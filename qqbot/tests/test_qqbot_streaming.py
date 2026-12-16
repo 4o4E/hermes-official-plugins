@@ -109,6 +109,19 @@ async def test_zero_remaining_length_does_not_end_stream(bot):
     assert not [r for r in requests if r[1].endswith("/messages") and not r[1].endswith("stream_messages")]
 
 
+async def test_final_with_trimmed_trailing_space_finalizes_without_duplicate(bot):
+    adapter, requests, responses = bot
+    responses.extend([httpx.Response(200, json={"id": "s1"}) for _ in range(4)])
+    await frame(adapter)
+    assert await frame(adapter, "answer  ▉")
+    assert await frame(adapter, "answer", end=True)
+    stream_body = [body for _, path, body in requests if path.endswith("/stream_messages")]
+    assert len(stream_body) == 2
+    assert stream_body[-1]["input_state"] == 10
+    assert not any(path.endswith("/messages") for _, path, _ in requests)
+    assert not any(method == "DELETE" for method, _, _ in requests)
+
+
 async def test_replace_never_rewrites_accepted_prefix(bot):
     adapter, requests, _ = bot
     adapter._stream_mode = "replace"

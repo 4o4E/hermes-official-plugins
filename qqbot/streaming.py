@@ -92,12 +92,27 @@ class QQStream:
         if not text.startswith(self.accepted):
             if not finalize:
                 return True
-            # The authoritative answer changed. Seal the old preview before
-            # attempting recall, then deliver the corrected answer in full.
-            await self.close(adapter)
-            if self.stream_id:
-                await adapter.delete_message(self.chat, self.stream_id)
-            self.accepted = ""
+            # Hermes can finalize with trailing whitespace removed while an
+            # interim frame already published it (the cursor suffix hides it).
+            # Closing the stream on the published text avoids a duplicate send.
+            if self.accepted.startswith(text) and not self.accepted[len(text):].strip():
+                text = self.accepted
+            else:
+                first_diff = next((i for i, (a, b) in enumerate(zip(self.accepted, text)) if a != b),
+                                  min(len(self.accepted), len(text)))
+                logger.warning(
+                    "QQ stream final does not extend accepted prefix (accepted=%d text=%d diff_at=%d "
+                    "accepted=%r text=%r)",
+                    len(self.accepted), len(text), first_diff,
+                    self.accepted[max(0, first_diff - 20):first_diff + 20],
+                    text[max(0, first_diff - 20):first_diff + 20],
+                )
+                # The authoritative answer changed. Seal the old preview before
+                # attempting recall, then deliver the corrected answer in full.
+                await self.close(adapter)
+                if self.stream_id:
+                    await adapter.delete_message(self.chat, self.stream_id)
+                self.accepted = ""
 
         # A stream keeps its original route. After the passive hour only the
         # final unconfirmed suffix can go out as a new proactive message.
