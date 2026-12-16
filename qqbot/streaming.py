@@ -62,8 +62,13 @@ class QQStream:
             self.remaining -= len(text) - len(self.accepted)
         self.accepted = text
         remaining = data.get("remain_msg_len")
+        # QQ currently answers 0 for a live C2C stream even when it just took
+        # text; treating that as "no room" truncates the first frame, ends the
+        # stream and sends the rest as a separate ordinary message. Only a
+        # positive value is a real room budget; malformed values keep the
+        # previous budget.
         if type(remaining) is int and remaining >= 0:
-            self.remaining = remaining
+            self.remaining = remaining if remaining > 0 else None
 
     async def close(self, adapter: QQAdapter) -> None:
         """Seal only acknowledged content on cancellation or a rejected update."""

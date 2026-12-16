@@ -59,7 +59,9 @@ async def test_stream_protocol_and_typing_handoff(bot, mode):
     assert not requests
     await adapter.send_typing("u")
     await adapter.stop_typing("u")
-    responses.extend([httpx.Response(200, json={"id": "first"}), httpx.Response(200, json={"id": "next"})])
+    responses.extend([httpx.Response(200, json={"id": "first"}),
+                      httpx.Response(200, json={"id": "typing"}),
+                      httpx.Response(200, json={"id": "next"})])
     assert await frame(adapter, "你好")
     await adapter.send_typing("u")
     assert await frame(adapter, "你好，")
@@ -67,8 +69,10 @@ async def test_stream_protocol_and_typing_handoff(bot, mode):
     assert not adapter._streams and not adapter._typing_due
     assert requests[0][2]["msg_type"] == 6
     assert requests[0][2]["msg_seq"] == 1
-    assert all(r[:2] == ("POST", "/v2/users/u/stream_messages") for r in requests[1:])
-    frames = [r[2] for r in requests[1:]]
+    assert [r[:2] for r in requests if r[2].get("msg_type") == 6] == [
+        ("POST", "/v2/users/u/messages"),
+    ] * 2
+    frames = [body for _, path, body in requests if path.endswith("/stream_messages")]
     assert [f["input_state"] for f in frames] == [1, 1, 10]
     assert [f["index"] for f in frames] == [0, 1, 2]
     assert [f.get("stream_msg_id") for f in frames] == [None, "first", "next"]
@@ -90,6 +94,19 @@ async def test_stream_strips_hermes_cursor_from_interim_frames(bot):
     assert [f["input_state"] for f in frames] == [1, 1, 10]
     assert all("▉" not in f["content_raw"] for f in frames)
     assert not any(method == "DELETE" for method, _, _ in requests)
+
+
+async def test_zero_remaining_length_does_not_end_stream(bot):
+    adapter, requests, responses = bot
+    responses.extend([httpx.Response(200, json={"id": "s1", "remain_msg_len": 0}) for _ in range(4)])
+    await frame(adapter)
+    await frame(adapter, "你好 ▉")
+    assert await frame(adapter, "你好，世界 ▉")
+    assert await frame(adapter, "你好，世界！", end=True)
+    frames = [body for _, path, body in requests if path.endswith("/stream_messages")]
+    assert [f["content_raw"] for f in frames] == ["你好", "，世界", "！"]
+    assert [f["input_state"] for f in frames] == [1, 1, 10]
+    assert not [r for r in requests if r[1].endswith("/messages") and not r[1].endswith("stream_messages")]
 
 
 async def test_replace_never_rewrites_accepted_prefix(bot):
@@ -271,9 +288,9 @@ async def test_followup_retires_previous_typing_task_and_stream_suppresses_whole
         await adapter.send_typing("u", {"reply_to_message_id": "second"})
         await adapter.on_processing_complete(previous, ProcessingOutcome.SUCCESS)
         assert not adapter._typing_tasks["u", "second"].done()
-        assert [body["msg_id"] for _, _, body in requests if body.get("msg_type") == 6] == [
-            "first", "other", "second",
-        ]
+        typing_ids = [body["msg_id"] for _, _, body in requests if body.get("msg_type") == 6]
+        assert typing_ids[:3] == ["first", "other", "second"]
+        assert "first" in typing_ids[3:]
     finally:
         for event in (previous, followup, other):
             await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)

@@ -1602,7 +1602,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except QQAPIError as exc:
                 if exc.expired and body.get("msg_id"):
                     self._limits.expire(chat, body["msg_id"])
-                    if stream or typing or attempt == 2:
+                    # A typing notice is not an answer: when the passive
+                    # window/slot is gone, retry once as an active input_notify
+                    # (no msg_id/msg_seq) so the indicator survives long turns.
+                    if stream or attempt == 2:
                         raise
                     body = {k: v for k, v in body.items() if k not in ("msg_id", "msg_seq")}
                     continue
@@ -1888,8 +1891,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         key = chat_id, msg_id
         now = time.monotonic()
         due, failures = self._typing_due.get(key, (0, 0))
-        if now < due or any(s.chat == chat_id and s.generating
-                            for s in self._streams.values()):
+        if now < due:
             return
         # Claim this tick before I/O. A concurrent progress callback must not
         # send a second notification, even when the first request times out.

@@ -127,6 +127,22 @@ async def test_repeated_errors_back_off_only_the_affected_turn(monkeypatch):
     assert [call.args[2]["msg_id"] for call in adapter._api_request.await_args_list] == ["m1", "m1", "new", "m1"]
 
 
+async def test_typing_falls_back_to_active_after_passive_expired():
+    from qqbot_plugin.delivery import QQAPIError
+
+    adapter = _adapter()
+    adapter._api_request = AsyncMock(side_effect=[QQAPIError(400, 40034128, "expired"), {}])
+
+    await adapter.send_typing("chat-1", metadata={"reply_to_message_id": "m1"})
+
+    assert adapter._api_request.await_count == 2
+    first = adapter._api_request.await_args_list[0].args[2]
+    second = adapter._api_request.await_args_list[1].args[2]
+    assert first["msg_id"] == "m1" and first["msg_type"] == 6
+    assert "msg_id" not in second and "msg_seq" not in second and second["msg_type"] == 6
+    assert adapter._limits.expired("chat-1", "m1")
+
+
 @pytest.mark.parametrize(
     "extra",
     [
