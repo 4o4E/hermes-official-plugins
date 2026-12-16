@@ -78,6 +78,20 @@ async def test_stream_protocol_and_typing_handoff(bot, mode):
     assert [f["content_raw"] for f in frames] == expected
 
 
+async def test_stream_strips_hermes_cursor_from_interim_frames(bot):
+    adapter, requests, responses = bot
+    responses.extend([httpx.Response(200, json={"id": "s1"}) for _ in range(4)])
+    await frame(adapter)
+    assert await frame(adapter, "你好 ▉")
+    assert await frame(adapter, "你好，世界 ▉")
+    assert await frame(adapter, "你好，世界", end=True)
+    frames = [body for _, path, body in requests if path.endswith("/stream_messages")]
+    assert [f["content_raw"] for f in frames] == ["你好", "，世界", ""]
+    assert [f["input_state"] for f in frames] == [1, 1, 10]
+    assert all("▉" not in f["content_raw"] for f in frames)
+    assert not any(method == "DELETE" for method, _, _ in requests)
+
+
 async def test_replace_never_rewrites_accepted_prefix(bot):
     adapter, requests, _ = bot
     adapter._stream_mode = "replace"

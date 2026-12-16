@@ -13,6 +13,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Hermes' StreamConsumer appends its visible cursor to native interim frames
+# (gateway.config.DEFAULT_STREAMING_CURSOR). QQ renders its own streaming state
+# and the cursor is not part of the answer: leaving it in accepted makes every
+# following frame fail the prefix check and forces a duplicate final send.
+_STREAM_CURSOR = " ▉"
+
+
+def strip_stream_cursor(text: str) -> str:
+    return text[:-len(_STREAM_CURSOR)] if text.endswith(_STREAM_CURSOR) else text
+
 
 @dataclass
 class QQStream:
@@ -67,7 +77,7 @@ class QQStream:
     async def push(self, adapter: QQAdapter, original: str, finalize: bool) -> bool:
         # Hermes can temporarily close a code fence or append a tool overlay.
         # QQ cannot remove either after publication. Hold the changing tail.
-        text = adapter.format_message(original)
+        text = adapter.format_message(strip_stream_cursor(original))
         if not finalize and text:
             text = text.partition("\n\n---\n")[0].rstrip("`\n")
             # A progress-only frame has no separator. Hermes prefixes these
