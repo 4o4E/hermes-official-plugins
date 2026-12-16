@@ -11,6 +11,7 @@ import dataclasses
 import importlib
 import importlib.machinery
 import logging
+from functools import partial
 from typing import Any
 
 from gateway.platforms._shared import config_connected_extra, env_is_connected
@@ -212,4 +213,11 @@ def register(ctx) -> None:
         logger.debug("qqbot: this Hermes core still ships QQ Bot built in; "
                     "the plugin stays inactive until core drops it")
         return
-    ctx.register_platform(**platform_kwargs())
+    kwargs = platform_kwargs()
+    # The manifest editor stores settings under plugins.entries.qqbot.settings.
+    # Bind them to this profile's factory. Explicit platform extras take precedence.
+    schema = getattr(getattr(ctx, "manifest", None), "config_schema", {})
+    settings = {k: v for k in schema if (v := ctx.get_config(k)) is not None}
+    if settings:
+        kwargs["adapter_factory"] = partial(QQAdapter, settings=settings)
+    ctx.register_platform(**kwargs)

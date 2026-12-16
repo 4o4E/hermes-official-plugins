@@ -1,13 +1,14 @@
 """Tests that QQAdapter.send() marks partial_overflow on multi-chunk mid-stream failure."""
 import pytest
 
+from gateway.config import PlatformConfig
 from gateway.platforms.base import SendResult
 from qqbot_plugin.adapter import QQAdapter
 
 
 @pytest.mark.asyncio
 async def test_send_marks_partial_overflow_when_second_chunk_fails():
-    bot = QQAdapter.__new__(QQAdapter)
+    bot = QQAdapter(PlatformConfig(enabled=True))
 
     async def fake_ensure_connected():
         return True
@@ -30,7 +31,7 @@ async def test_send_marks_partial_overflow_when_second_chunk_fails():
     assert not result.success
     assert len(calls) == 2
     assert calls[0][2] == "orig_1"
-    assert calls[1][2] is None
+    assert calls[1][2] == "orig_1"  # each chunk gets its own passive sequence
     assert isinstance(result.raw_response, dict)
     assert result.raw_response["partial_overflow"] is True
     assert result.raw_response["delivered_chunks"] == 1

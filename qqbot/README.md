@@ -4,7 +4,7 @@
 
 > Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly built into [Hermes Agent](https://github.com/NousResearch/hermes-agent) core (`plugins/platforms/qqbot`); this directory carries its full history.
 
-Connect Hermes to QQ through the **official QQ Bot API (v2)**: private (C2C) chats, group @-mentions and guild
+Connect Hermes to QQ through the **official QQ Bot API (v2)** with private (C2C) chats, group @-mentions and guild
 channels over QQ's bot WebSocket gateway, replies (text, markdown, inline approval/update buttons and native
 media) over the REST API, voice transcription, scan-to-configure setup and cron delivery to a home channel.
 
@@ -74,13 +74,23 @@ QQ_CLIENT_SECRET=your-app-secret
 Fine-grained settings live in `config.yaml`:
 
 ```yaml
+streaming:
+  enabled: true                  # global Hermes switch for model deltas
+  transport: auto
 platforms:
   qqbot:
     enabled: true
+    typing_indicator: true       # Hermes typing switch
     extra:
       app_id: "your-app-id"
       client_secret: "your-secret"
       markdown_support: true       # QQ markdown (msg_type 2); config only
+      typing_enabled: true
+      input_second: 60
+      refresh_interval: 15
+      native_streaming: true
+      input_mode: append
+      admin_groups: []             # group OpenIDs eligible for 50 replies
       dm_policy: "pairing"         # pairing | open | allowlist | disabled
       allow_from: ["user_openid_1"]
       group_policy: "allowlist"    # open | allowlist | disabled
@@ -101,6 +111,60 @@ gateway refuse to start. With an allowlist set, strangers get no pairing codes.
 ```bash
 hermes gateway
 ```
+
+## Typing, long tasks and streaming
+
+In a private chat, send a question that requires a tool. Hermes starts the QQ typing indicator when it
+accepts the turn, renews it while the model or tool is working and pauses it during approval waits.
+The first streamed text takes over the indicator. Completion, interruption, cancellation and errors stop
+renewals. [QQ's input notification](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)
+defines only a start duration. The client can keep showing the last notice until that duration expires.
+Each new question gets its own immediate notification, subject to QQ rate limits.
+
+The six plugin settings below work in `platforms.qqbot.extra` or `plugins.entries.qqbot.settings`.
+Explicit platform settings take precedence. Restart the gateway after changing them.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `typing_enabled` | `true` | Enable private typing notices. Hermes also requires `platforms.qqbot.typing_indicator` to be enabled. |
+| `input_second` | `60` | Integer notice duration in seconds, up to 60. |
+| `refresh_interval` | `15` | Positive integer seconds below `input_second`. Renewal runs on the next Hermes typing tick. |
+| `native_streaming` | `true` | Allow native private replies. Set to `false` for clients unable to display streams. |
+| `input_mode` | `append` | Send the new suffix with `append` or the cumulative text with `replace`. Both preserve the accepted prefix. |
+| `admin_groups` | `[]` | List only group OpenIDs where the bot developer is an owner or administrator. This setting grants no permissions. |
+
+Model streaming needs a Hermes version with the native stream consumer, global `streaming.enabled: true`
+and a transport other than `off`. The global switch also affects other platforms.
+`display.platforms.qqbot.streaming: false` disables model deltas on QQ. Hermes controls tool progress
+and interim commentary separately. For typing and answer text alone, set `tool_progress: "off"` and
+`interim_assistant_messages: false` under `display.platforms.qqbot`. The plugin posts no periodic text.
+[Group messages](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)
+and guild channels use ordinary delivery. Their APIs do not offer these C2C indicators.
+
+### Delivery and limits
+
+- The [C2C stream API](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html)
+  uses one reply sequence and a zero-based fragment index. Each continuation uses the previous response's
+  `id`. The plugin sends Markdown by default, or plain text with `markdown_support: false`.
+  It holds temporary code-fence endings and tool overlays. Symbol-led answers and text after a Markdown
+  rule can appear at completion because Hermes delivers progress and answer text through the same callback.
+- If QQ rejects streaming, the final answer goes through ordinary messages. After partial acceptance the
+  plugin closes the stream and sends only the unconfirmed suffix. The same rule applies at QQ's
+  `remain_msg_len` limit or 4,000 characters. Longer tails use Hermes Markdown chunking.
+  If the final answer actually changes an accepted prefix, the plugin attempts to recall the preview
+  before sending the corrected answer. A failed recall can leave the preview visible.
+- [QQ reply limits](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)
+  allow 4 private replies or 5 group replies per incoming message within 60 minutes, increased to 50
+  for eligible groups. Input notices conservatively count toward the budget and leave one passive reply
+  for content. Further renewals and replies use proactive delivery, which users can disable in QQ.
+- The gateway budgets 50 stream requests and 100 ordinary requests per second. Proactive messages
+  are limited to 20 per minute and 1,000 per rolling 24 hours per recipient. The adapter uses the
+  unverified bot limits of 30 proactive messages per minute per chat type and 5 per second for private
+  chats. Counters are local to the running adapter. Other processes, including standalone cron sends,
+  share QQ's server quotas. Short transient failures retry with backoff and the same sequence.
+  Longer rate limits are reported to Hermes. A denied proactive send or exhausted quota can prevent delivery.
+- QQ acknowledges server acceptance. It supplies no client rendering receipt. A lost HTTP response
+  leaves delivery uncertain, and a client that silently ignores a successful stream cannot be detected.
 
 ## Inline approvals and update prompts
 

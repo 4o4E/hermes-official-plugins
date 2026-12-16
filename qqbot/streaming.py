@@ -1,0 +1,113 @@
+"""Translate Hermes cumulative frames into a QQ C2C stream."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import unicodedata
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .adapter import QQAdapter
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class QQStream:
+    chat: str
+    reply_to: str | None
+    route: dict | None = None
+    stream_id: str | None = None
+    index: int = 0
+    accepted: str = ""
+    remaining: int | None = None
+    buffered: bool = False
+
+    @property
+    def generating(self) -> bool:
+        return self.route is not None and not self.buffered
+
+    async def _post(self, adapter: QQAdapter, text: str, *, end: bool) -> None:
+        # QQ's id and sequence identify the logical message. Only index changes
+        # between fragments. A replace must preserve all acknowledged text.
+        mode = adapter._stream_mode
+        body = {
+            **self.route, "input_mode": mode, "input_state": 10 if end else 1,
+            "index": self.index, "content_type": "markdown" if adapter._markdown_support else "text",
+            "content_raw": text if mode == "replace" else text[len(self.accepted):],
+        }
+        if self.stream_id:
+            body["stream_msg_id"] = self.stream_id
+        # Leave time inside Hermes' five-second join for a close and a
+        # normal send. This includes rate-limit waits and HTTP retries.
+        async with asyncio.timeout(1.5):
+            data = await adapter._message_request("c2c", self.chat, body, stream=True)
+        if not data.get("id"):
+            raise RuntimeError("Missing QQ stream id")
+        self.stream_id = data["id"]
+        self.index += 1
+        if self.remaining is not None:
+            self.remaining -= len(text) - len(self.accepted)
+        self.accepted = text
+        self.remaining = data.get("remain_msg_len", self.remaining)
+
+    async def close(self, adapter: QQAdapter) -> None:
+        """Seal only acknowledged content on cancellation or a rejected update."""
+        if self.stream_id and not self.buffered:
+            try:
+                await self._post(adapter, self.accepted, end=True)
+            except (RuntimeError, ValueError, TimeoutError) as exc:
+                logger.warning("QQ stream close failed: %s", exc)
+        self.buffered = True
+
+    async def push(self, adapter: QQAdapter, original: str, finalize: bool) -> bool:
+        # Hermes can temporarily close a code fence or append a tool overlay.
+        # QQ cannot remove either after publication. Hold the changing tail.
+        text = adapter.format_message(original)
+        if not finalize and text:
+            text = text.partition("\n\n---\n")[0].rstrip("`\n")
+            # A progress-only frame has no separator. Hermes prefixes these
+            # lines with a tool icon. Defer symbol-led answers until final too.
+            if text and unicodedata.category(text[0]) == "So":
+                return True
+        if not text.startswith(self.accepted):
+            if not finalize:
+                return True
+            # The authoritative answer changed. Seal the old preview before
+            # attempting recall, then deliver the corrected answer in full.
+            await self.close(adapter)
+            if self.stream_id:
+                await adapter.delete_message(self.chat, self.stream_id)
+            self.accepted = ""
+
+        # A stream keeps its original route. After the passive hour only the
+        # final unconfirmed suffix can go out as a new proactive message.
+        if self.generating and self.route and adapter._limits.expired(self.chat, self.route["msg_id"]):
+            await self.close(adapter)
+        if not self.buffered and (text != self.accepted or finalize and self.stream_id):
+            if self.route is None:
+                self.route = adapter._limits.reserve("c2c", self.chat, self.reply_to)
+            limit = adapter.MAX_MESSAGE_LENGTH
+            if self.remaining is not None:
+                limit = min(limit, len(self.accepted) + self.remaining)
+            head = text[:limit]
+            end = finalize or len(text) >= limit
+            try:
+                if not self.stream_id:
+                    await self._post(adapter, head, end=False)
+                if end or head != self.accepted:
+                    await self._post(adapter, head, end=end)
+                self.buffered = end
+            except (RuntimeError, ValueError, TimeoutError) as exc:
+                logger.warning("QQ stream update failed, buffering until final: %s", exc)
+                await self.close(adapter)
+
+        # A False interim result makes Hermes send a permanent partial preview
+        # via its edit transport. Keep ownership until the authoritative final.
+        if not finalize or text == self.accepted:
+            return True
+        chunks = adapter.truncate_message(text[len(self.accepted):], adapter.MAX_MESSAGE_LENGTH)
+        result = await adapter._send_tail(self.chat, self.reply_to, original, chunks)
+        return result.success

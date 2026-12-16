@@ -1,7 +1,7 @@
 """QQ Bot platform adapter (Official QQ Bot API v2): WebSocket gateway for inbound
 events, REST (``api.sgroup.qq.com``) for outbound messages and media uploads.
 
-config.yaml ``platforms.qq.extra``: app_id / client_secret (or QQ_APP_ID /
+config.yaml ``platforms.qqbot.extra``: app_id / client_secret (or QQ_APP_ID /
 QQ_CLIENT_SECRET), markdown_support, dm_policy + allow_from, group_policy +
 group_allow_from (open | allowlist | disabled | pairing), and optional ``stt``
 {provider, baseUrl, apiKey, model} (or QQ_STT_* env vars). Voice transcription
@@ -19,7 +19,6 @@ import mimetypes
 import os
 import re
 import time
-import uuid
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -59,6 +58,8 @@ from .constants import (
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
     SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
+from .delivery import MessageLimits, QQAPIError
+from .streaming import QQStream
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .keyboards import (
@@ -126,10 +127,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # QQ Bot API does not support editing sent messages.
     SUPPORTS_MESSAGE_EDITING = False
+    SUPPORTS_NATIVE_STREAMING = True
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     ALLOW_ALL_ENV_PREFIX = "QQ"
-    _TYPING_INPUT_SECONDS = 60  # input_notify duration reported to QQ
-    _TYPING_DEBOUNCE_SECONDS = 50  # refresh before it expires
 
     # WS close codes that are unrecoverable → stop reconnecting.
     _FATAL_CLOSE_CODES = {
@@ -166,10 +166,31 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """Return True only when the QQ WebSocket transport is usable."""
         return bool(self._running and self._ws and not self._ws.closed)
 
-    def __init__(self, config: PlatformConfig):
+    def __init__(self, config: PlatformConfig, *, settings: dict | None = None):
         super().__init__(config, Platform(PLATFORM_NAME))
 
-        extra = config.extra or {}
+        extra = {**(settings or {}), **(config.extra or {})}
+        for key in ("typing_enabled", "native_streaming"):
+            if not isinstance(extra.get(key, True), bool):
+                raise TypeError(f"qqbot {key} must be a boolean")
+        self._typing_enabled = extra.get("typing_enabled", True) and getattr(config, "typing_indicator", True)
+        self._input_second = extra.get("input_second", 60)
+        self._refresh_interval = extra.get("refresh_interval", 15)
+        if type(self._input_second) is not int or not 1 <= self._input_second <= 60:
+            raise ValueError("qqbot input_second must be an integer from 1 to 60")
+        if type(self._refresh_interval) is not int or not 0 < self._refresh_interval < self._input_second:
+            raise ValueError("qqbot refresh_interval must be a positive integer below input_second")
+        self.SUPPORTS_NATIVE_STREAMING = extra.get("native_streaming", True)
+        self._stream_mode = extra.get("input_mode", "append")
+        if self._stream_mode not in ("append", "replace"):
+            raise ValueError("qqbot input_mode must be append or replace")
+        groups = extra.get("admin_groups", [])
+        if not isinstance(groups, list) or any(not isinstance(g, str) or not g.strip() for g in groups):
+            raise ValueError("qqbot admin_groups must be a list of group OpenIDs")
+        self._limits = MessageLimits(groups)
+        self._streams: dict[tuple[str, str], QQStream] = {}
+        self._pending_tails: dict[tuple[str, str | None], tuple[str, list[str]]] = {}
+        self._typing_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
         self._markdown_support = bool(extra.get("markdown_support", True))
@@ -197,7 +218,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
         self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
-        self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
+        # (chat, inbound id) -> (next allowed monotonic time, consecutive failures)
+        self._typing_due: dict[tuple[str, str], tuple[float, int]] = {}
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
@@ -275,6 +297,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _cleanup(self) -> None:
         """Close WebSocket, HTTP session, and client; fail pending futures."""
+        for task in list(self._typing_tasks.values()):
+            await cancel_task(task)
+        self._typing_tasks.clear()
+        self._typing_due.clear()
+        self._pending_tails.clear()
+        if self._streams:
+            await asyncio.gather(*(s.close(self) for s in self._streams.values()))
+        self._streams.clear()
         await self._close_ws()
         if self._http_client:
             await self._http_client.aclose()
@@ -575,6 +605,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         try:
             return asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
+            coro.close()
             return None
 
     def _close_ws_soon(self) -> None:
@@ -637,19 +668,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return None
         return payload if isinstance(payload, dict) else None
 
-    @staticmethod
-    def _next_msg_seq(msg_id: str) -> int:
-        """Generate a message sequence number in 0..65535 range."""
-        time_part = int(time.time()) % 100000000
-        rand = int(uuid.uuid4().hex[:4], 16)
-        return (time_part ^ rand) % 65536
-
     # ── Inbound message handling ──
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Cache the last message ID per chat, then delegate to base."""
-        if event.message_id and event.source.chat_id:
+        if event.message_id and event.source.chat_id and not event.internal:
             self._last_msg_id[event.source.chat_id] = event.message_id
+            self._limits.received(event.source.chat_id, event.message_id, event.timestamp.timestamp())
         await super().handle_message(event)
 
     def _load_seen_message_ids(self) -> None:
@@ -1423,12 +1448,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         headers = await self._auth_headers()
         try:
             resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
-            data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
-            if resp.status_code >= 400:
-                qq_code = data.get("code")
-                code_info = f" (QQ code {qq_code})" if qq_code is not None else ""
-                raise RuntimeError(
-                    f"QQ Bot API error [{resp.status_code}] {path}{code_info}: {data.get('message', data)}")
+            try:
+                data = resp.json() if resp.content else {}  # DELETE succeeds with an empty body
+            except ValueError:
+                if resp.status_code < 400:
+                    raise
+                data = {}
+            code = int(data.get("biz_code") or data.get("err_code") or data.get("code") or 0)
+            if resp.status_code >= 400 or code:
+                retry_after = 0
+                with contextlib.suppress(ValueError):
+                    retry_after = float(resp.headers.get("Retry-After", 0))
+                raise QQAPIError(resp.status_code, code, data.get("message", "request rejected"), retry_after)
             return data
         except httpx.TimeoutException as exc:
             raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
@@ -1489,46 +1520,61 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send text/markdown: format, split via truncate_message(), retry transient failures."""
-        del metadata
+        # The consumer may still try the edit transport in groups after a
+        # negative native probe. Decline its provisional send so only the
+        # final snapshot reaches a chat where messages cannot be edited.
+        if metadata and metadata.get("expect_edits"):
+            return SendResult(success=False, error="QQ messages cannot be edited")
+        if metadata and metadata.get("force_proactive_send"):
+            reply_to = None
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         if not content or not content.strip():
             return SendResult(success=True)
 
+        pending = self._pending_tails.get((chat_id, reply_to))
+        if pending and pending[0] == content:
+            return await self._send_tail(chat_id, reply_to, content, pending[1])
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
-        next_reply_to = reply_to
+        guild = self._guess_chat_type(chat_id) == "guild"
 
         async def _send_one(chunk: str) -> SendResult:
-            nonlocal next_reply_to
-            result = await self._send_chunk(chat_id, chunk, next_reply_to)
-            next_reply_to = None  # only reply_to the first chunk
+            nonlocal reply_to
+            result = await self._send_chunk(chat_id, chunk, reply_to)
+            if guild:
+                reply_to = None
             return result
 
         return await send_chunks(chunks, _send_one)
 
-    _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
+    async def _send_tail(self, chat_id: str, reply_to: str | None, original: str, chunks: list[str]) -> SendResult:
+        """Hermes retries the full final on False. Resume at the first unacknowledged
+        chunk if normal delivery also failed after a partial native stream."""
+        key = chat_id, reply_to
+
+        async def send_one(chunk):
+            return await self._send_chunk(chat_id, chunk, reply_to)
+
+        result = await send_chunks(chunks, send_one)
+        if result.success:
+            self._pending_tails.pop(key, None)
+        else:
+            delivered = (result.raw_response or {}).get("delivered_chunks", 0)
+            self._pending_tails[key] = original, chunks[delivered:]
+        return result
 
     async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
-        last_exc: Optional[Exception] = None
         sender = self._text_sender(self._guess_chat_type(chat_id))
         if sender is None:
             return SendResult(success=False, error=f"Unknown chat type for {chat_id}")
-        for attempt in range(3):
-            try:
-                return await sender(chat_id, content, reply_to)
-            except Exception as exc:
-                last_exc = exc
-                if any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
-                    break  # permanent — don't retry
-                if attempt < 2:
-                    delay = 1.0 * (2 ** attempt)
-                    logger.warning("[%s] send retry %d/3 after %.1fs: %s", self._log_tag, attempt + 1, delay, exc)
-                    await asyncio.sleep(delay)
-
-        error_msg = (str(last_exc) or type(last_exc).__name__) if last_exc else "Unknown error"
-        logger.error("[%s] Send failed: %s", self._log_tag, error_msg)
-        retryable = not any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
-        return SendResult(success=False, error=error_msg, retryable=retryable)
+        try:
+            return await sender(chat_id, content, reply_to)
+        except QQAPIError as exc:
+            return SendResult(success=False, error=str(exc), retryable=exc.transient,
+                              retry_after=exc.retry_after or None)
+        except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+            return SendResult(success=False, error=str(exc) or type(exc).__name__,
+                              retryable=isinstance(exc, httpx.ConnectError))
 
     @staticmethod
     def _rest_path(chat_type: str, target_id: str, endpoint: str) -> str:
@@ -1540,22 +1586,56 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _messages_path(cls, chat_type: str, target_id: str) -> str:
         return cls._rest_path(chat_type, target_id, "messages")
 
-    async def _post_message(self, path: str, body: dict[str, Any]) -> SendResult:
-        """POST a message body and wrap the response as a successful SendResult."""
-        data = await self._api_request("POST", path, body)
-        return SendResult(success=True, message_id=str(data.get("id", uuid.uuid4().hex[:12])), raw_response=data)
+    async def _message_request(self, kind: str, chat: str, body: dict, *, stream=False) -> dict:
+        """Retries keep the original de-duplication key. A rejected passive
+        reply may switch to proactive, but an existing stream cannot change routes."""
+        endpoint = "stream_messages" if stream else "messages"
+        path = self._rest_path(kind, chat, endpoint)
+        typing = body.get("msg_type") == MSG_TYPE_INPUT_NOTIFY
+        for attempt in range(3):
+            await self._limits.acquire(endpoint, kind, chat, typing=typing,
+                                       proactive="msg_id" not in body and "stream_msg_id" not in body)
+            try:
+                return await self._api_request("POST", path, body, timeout=2 if stream else DEFAULT_API_TIMEOUT)
+            except QQAPIError as exc:
+                if exc.expired and body.get("msg_id"):
+                    self._limits.expire(chat, body["msg_id"])
+                    if stream or typing or attempt == 2:
+                        raise
+                    body = {k: v for k, v in body.items() if k not in ("msg_id", "msg_seq")}
+                    continue
+                if exc.code in {40034011, 40034124, 40034127} and "markdown" in body and attempt < 2:
+                    body = dict(body, msg_type=MSG_TYPE_TEXT, content=body["markdown"]["content"])
+                    del body["markdown"]
+                    continue
+                delay = exc.retry_after or 0.25 * 2**attempt
+                if exc.limited and exc.code != 40034100:
+                    self._limits.cooldown[endpoint] = max(self._limits.cooldown.get(endpoint, 0),
+                                                          time.monotonic() + delay)
+                if typing or not exc.transient or attempt == 2 or delay > 1:
+                    raise
+            except httpx.ConnectError as exc:
+                if typing or attempt == 2:
+                    raise RuntimeError("QQ connection failed") from exc
+                delay = 0.25 * 2**attempt
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"QQ request failed: {type(exc).__name__}") from exc
+            logger.warning("[%s] Retrying %s after %.2fs", self._log_tag, endpoint, delay)
+            await asyncio.sleep(delay)
+
+    async def _post_message(self, kind: str, chat: str, body: dict, reply_to: str | None) -> SendResult:
+        body.update(self._limits.reserve(kind, chat, reply_to))
+        data = await self._message_request(kind, chat, body)
+        return SendResult(success=True, message_id=data.get("id"), raw_response=data)
 
     async def _send_text_to(
         self, chat_type: str, target_id: str, content: str, reply_to: Optional[str] = None,
         keyboard: Optional[InlineKeyboard] = None) -> SendResult:
         """Send text (optionally with an inline keyboard) to a c2c user or group."""
-        self._next_msg_seq(reply_to or target_id)
-        body = self._build_text_body(content, reply_to)
-        if reply_to:
-            body["msg_id"] = reply_to
+        body = self._build_text_body(content)
         if keyboard is not None:
             body["keyboard"] = keyboard.to_dict()
-        return await self._post_message(self._messages_path(chat_type, target_id), body)
+        return await self._post_message(chat_type, target_id, body, reply_to)
 
     async def _send_c2c_text(self, openid, content, reply_to=None, keyboard=None) -> SendResult:
         return await self._send_text_to("c2c", openid, content, reply_to, keyboard)
@@ -1576,7 +1656,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         body: dict[str, Any] = {"content": content[: self.MAX_MESSAGE_LENGTH]}
         if reply_to:
             body["msg_id"] = reply_to
-        return await self._post_message(f"/channels/{channel_id}/messages", body)
+        data = await self._api_request("POST", f"/channels/{channel_id}/messages", body)
+        return SendResult(success=True, message_id=data.get("id"), raw_response=data)
 
     # ── Message recall ──
 
@@ -1655,15 +1736,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_id, content, build_update_prompt_keyboard(), reply_to=self._last_msg_id.get(chat_id)
         )
 
-    def _build_text_body(self, content: str, reply_to: Optional[str] = None) -> dict[str, Any]:
-        msg_seq = self._next_msg_seq(reply_to or "default")
+    def _build_text_body(self, content: str) -> dict[str, Any]:
         text = content[: self.MAX_MESSAGE_LENGTH]
         if self._markdown_support:
-            return {"markdown": {"content": text}, "msg_type": MSG_TYPE_MARKDOWN, "msg_seq": msg_seq}
-        body: dict[str, Any] = {"content": text, "msg_type": MSG_TYPE_TEXT, "msg_seq": msg_seq}
-        if reply_to:
-            body["message_reference"] = {"message_id": reply_to}
-        return body
+            return {"markdown": {"content": text}, "msg_type": MSG_TYPE_MARKDOWN}
+        # QQ's separate message_reference requires a REFIDX, not a reply msg_id.
+        return {"content": text, "msg_type": MSG_TYPE_TEXT}
 
     # ── Native media sending ──
 
@@ -1721,12 +1799,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if not file_info:
                 return SendResult(success=False, error=f"Upload returned no file_info: {upload}")
             body: dict[str, Any] = {
-                "msg_type": MSG_TYPE_MEDIA, "media": {"file_info": file_info}, "msg_seq": self._next_msg_seq(chat_id)}
+                "msg_type": MSG_TYPE_MEDIA, "media": {"file_info": file_info}}
             if caption:
                 body["content"] = caption[: self.MAX_MESSAGE_LENGTH]
-            if reply_to:
-                body["msg_id"] = reply_to
-            return await self._post_message(self._messages_path(chat_type, chat_id), body)
+            return await self._post_message(chat_type, chat_id, body, reply_to)
         except UploadDailyLimitExceededError as exc:
             # Non-retryable quota hit; give the model actionable text.
             logger.warning("[%s] Daily upload limit exceeded for %s (%s)", self._log_tag, exc.file_name, exc.file_size_human)
@@ -1766,26 +1842,107 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # ── Typing indicator ──
 
+    def status_metadata_for_turn(self, chat_id: str, anchor: str, metadata=None) -> dict:
+        """Bind refreshes and cleanup to the event even if another arrives while busy."""
+        return {**(metadata or {}), "reply_to_message_id": anchor}
+
+    def _start_typing_refresh(self, event, interrupt_event, metadata):
+        if not self._typing_enabled or event.internal or self._guess_chat_type(event.source.chat_id) != "c2c":
+            return None
+        task = super()._start_typing_refresh(event, interrupt_event, metadata)
+        if task is not None:
+            self._typing_tasks[event.source.chat_id, event.message_id] = task
+        return task
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """In-band follow-ups get processing hooks without a new base refresh
+        loop. Use the same gateway eligibility checks and cancellation behavior."""
+        chat_id = event.source.chat_id
+        if event.message_id and (chat_id, event.message_id) not in self._typing_tasks:
+            metadata = self.status_metadata_for_turn(chat_id, event.message_id)
+            self._start_typing_refresh(event, asyncio.Event(), metadata)
+        # Give the immediate tick a chance even for a synchronous command handler.
+        await asyncio.sleep(0)
+
+    async def _keep_typing(self, chat_id, interval=2.0, metadata=None, stop_event=None):
+        """Hermes owns cancellation, approval pauses and the per-tick timeout."""
+        if self._typing_enabled and self._guess_chat_type(chat_id) == "c2c":
+            await super()._keep_typing(chat_id, min(interval, self._refresh_interval),
+                                       metadata=metadata, stop_event=stop_event)
+
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """C2C-only input notify, debounced to ~50s (API shows a 60s indicator);
-        needs the last inbound msg_id from ``_last_msg_id``."""
-        msg_id = self._last_msg_id.get(chat_id)
-        now = time.time()
-        if (
-            not self.is_connected or self._guess_chat_type(chat_id) != "c2c" or not msg_id
-            or now - self._typing_sent_at.get(chat_id, 0.0) < self._TYPING_DEBOUNCE_SECONDS
-        ):
+        msg_id = (metadata or {}).get("reply_to_message_id") or self._last_msg_id.get(chat_id)
+        if (not self._typing_enabled or not self.is_connected or not msg_id
+                or self._guess_chat_type(chat_id) != "c2c" or chat_id in self._typing_paused):
             return
+        key = chat_id, msg_id
+        now = time.monotonic()
+        due, failures = self._typing_due.get(key, (0, 0))
+        if now < due or any(s.chat == chat_id and s.reply_to == msg_id and s.generating
+                            for s in self._streams.values()):
+            return
+        # Claim this tick before I/O. A concurrent progress callback must not
+        # send a second notification, even when the first request times out.
+        self._typing_due[key] = now + self._refresh_interval, 0
+        body = {
+            **self._limits.reserve("c2c", chat_id, msg_id, typing=True),
+            "msg_type": MSG_TYPE_INPUT_NOTIFY,
+            "input_notify": {"input_type": 1, "input_second": self._input_second},
+        }
         try:
-            body = {
-                "msg_type": MSG_TYPE_INPUT_NOTIFY,
-                "msg_id": msg_id,
-                "input_notify": {"input_type": 1, "input_second": self._TYPING_INPUT_SECONDS},
-                "msg_seq": self._next_msg_seq(chat_id)}
-            await self._api_request("POST", f"/v2/users/{chat_id}/messages", body)
-            self._typing_sent_at[chat_id] = now
-        except Exception as exc:
-            logger.debug("[%s] send_typing failed: %s", self._log_tag, exc)
+            async with asyncio.timeout(1.25):
+                await self._message_request("c2c", chat_id, body)
+        except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+            if key in self._typing_due:
+                delay = max(min(60, self._refresh_interval * 2**failures), getattr(exc, "retry_after", 0))
+                self._typing_due[key] = time.monotonic() + delay, min(failures + 1, 6)
+            logger.warning("[%s] QQ typing notification failed: %s", self._log_tag, exc)
+
+    async def stop_typing(self, chat_id: str, metadata=None) -> None:
+        """QQ only defines input_type=1. Stop refreshing and let QQ clear the notice."""
+        msg_id = (metadata or {}).get("reply_to_message_id") or self._last_msg_id.get(chat_id)
+        self._typing_due.pop((chat_id, msg_id), None)
+
+    def supports_native_streaming(self, *, chat_type=None, metadata=None) -> bool:
+        return self.SUPPORTS_NATIVE_STREAMING and chat_type in ("dm", "c2c")
+
+    async def send_stream_frame(self, text: str, *, chat_id: str, turn_id: str,
+                                reply_to: str | None = None, finalize: bool = False) -> bool:
+        """Hermes seeds with an empty snapshot. Keep using input_notify until
+        real text arrives so a tool-only turn creates no empty QQ message."""
+        if not self.SUPPORTS_NATIVE_STREAMING or self._guess_chat_type(chat_id) != "c2c":
+            return False
+        key = chat_id, turn_id
+        if not text and not finalize:
+            self._streams.setdefault(key, QQStream(chat_id, reply_to))
+            return True
+        stream = self._streams.get(key)
+        if stream is None:
+            return False
+        try:
+            if finalize and (not text or (text == "✅" and not stream.accepted)):
+                await stream.close(self)
+                return True
+            return await stream.push(self, text, finalize)
+        except asyncio.CancelledError:
+            self._streams.pop(key, None)
+            await stream.close(self)
+            raise
+        finally:
+            if finalize:
+                self._streams.pop(key, None)
+                await self.stop_typing(chat_id, {"reply_to_message_id": reply_to})
+
+    async def on_processing_complete(self, event: MessageEvent, outcome) -> None:
+        """A stale/cancelled consumer may exit without a final native frame."""
+        chat_id = event.source.chat_id
+        await cancel_task(self._typing_tasks.pop((chat_id, event.message_id), None))
+        self._pending_tails.pop((chat_id, event.message_id), None)
+        await self.stop_typing(chat_id, {"reply_to_message_id": event.message_id})
+        for key, stream in list(self._streams.items()):
+            if stream.chat == chat_id and stream.reply_to == event.message_id:
+                self._streams.pop(key)
+                await stream.close(self)
 
     # ── Format / chat info / helpers ──
 

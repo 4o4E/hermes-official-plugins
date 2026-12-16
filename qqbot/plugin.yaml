@@ -1,7 +1,7 @@
 name: qqbot
 label: QQ Bot
 kind: platform
-version: 2.0.1
+version: 2.1.0
 description: >
   QQ Bot gateway adapter for Hermes Agent on the official QQ Bot API v2. WebSocket
   gateway for inbound DMs, group and guild chats, REST for outbound text and native media, voice transcription,
@@ -13,6 +13,31 @@ homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/qqbo
 requires_hermes: ">=0.23.4"
 provides_tools: []
 provides_hooks: []
+config_schema:
+  typing_enabled:
+    type: bool
+    default: true
+    description: "Refresh the QQ C2C typing indicator during a turn."
+  input_second:
+    type: int
+    default: 60
+    description: "QQ typing duration in seconds, at most 60 and greater than refresh_interval."
+  refresh_interval:
+    type: int
+    default: 15
+    description: "Minimum seconds between typing renewals, positive and below input_second."
+  native_streaming:
+    type: bool
+    default: true
+    description: "Allow native C2C replies when Hermes streaming is enabled."
+  input_mode:
+    type: str
+    default: append
+    description: "QQ stream input mode, append or replace."
+  admin_groups:
+    type: list
+    default: []
+    description: "Group OpenIDs where the bot developer is owner or admin and qualifies for 50 passive replies."
 requires_env:
   - name: QQ_APP_ID
     description: "QQ Bot App ID from QQ Open Platform (q.qq.com)"
