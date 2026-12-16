@@ -51,7 +51,9 @@ class QQStream:
         if self.remaining is not None:
             self.remaining -= len(text) - len(self.accepted)
         self.accepted = text
-        self.remaining = data.get("remain_msg_len", self.remaining)
+        remaining = data.get("remain_msg_len")
+        if type(remaining) is int and remaining >= 0:
+            self.remaining = remaining
 
     async def close(self, adapter: QQAdapter) -> None:
         """Seal only acknowledged content on cancellation or a rejected update."""
@@ -106,8 +108,9 @@ class QQStream:
 
         # A False interim result makes Hermes send a permanent partial preview
         # via its edit transport. Keep ownership until the authoritative final.
-        if not finalize or text == self.accepted:
+        tail = text[len(self.accepted):]
+        if not finalize or not tail.strip():
             return True
-        chunks = adapter.truncate_message(text[len(self.accepted):], adapter.MAX_MESSAGE_LENGTH)
+        chunks = adapter.truncate_message(tail, adapter.MAX_MESSAGE_LENGTH)
         result = await adapter._send_tail(self.chat, self.reply_to, original, chunks)
         return result.success

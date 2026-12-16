@@ -3,10 +3,12 @@
 import asyncio
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
@@ -19,11 +21,16 @@ async def bot():
     requests = []
     responses = []
 
-    def handle(request):
+    async def handle(request):
         body = json.loads(request.content) if request.content else {}
         requests.append((request.method, request.url.path, body))
         if responses:
-            return responses.pop(0)
+            response = responses.pop(0)
+            if isinstance(response, asyncio.Future):
+                return await response
+            if isinstance(response, httpx.HTTPError):
+                raise response
+            return response
         return httpx.Response(200, json={"id": "stream" if request.url.path.endswith("stream_messages") else "sent"})
 
     adapter = QQAdapter(PlatformConfig(enabled=True))
@@ -109,6 +116,39 @@ async def test_partial_failure_sends_only_unacknowledged_tail(bot, code):
     assert not adapter._streams
 
 
+async def test_rejected_final_with_only_trailing_whitespace_sends_no_ordinary_message(bot):
+    adapter, requests, responses = bot
+    await frame(adapter)
+    await frame(adapter, "Hello world\n")
+    responses.append(httpx.Response(400, json={"code": 40007}))
+
+    assert await frame(adapter, "Hello world\n", end=True)
+    assert [body["content_raw"] for _, path, body in requests if path.endswith("/stream_messages")] == [
+        "Hello world", "\n", "",
+    ]
+    assert all(path.endswith("/stream_messages") for _, path, _ in requests)
+    assert not adapter._pending_tails
+
+
+@pytest.mark.parametrize("retry_content", ["confirmed missing", "  confirmed missing\n"])
+async def test_final_retry_uses_only_pending_tail_with_or_without_outer_whitespace(bot, retry_content):
+    adapter, requests, responses = bot
+    original = "  confirmed missing\n"
+    await frame(adapter)
+    await frame(adapter, "  confirmed")
+    responses.extend([httpx.Response(400, json={"code": 40007}),
+                      httpx.Response(200, json={"id": "stream"}),
+                      httpx.Response(403, json={"code": 40034105})])
+    assert not await frame(adapter, original, end=True)
+    assert adapter._pending_tails["u", "inbound"] == ("confirmed missing", [" missing\n"])
+
+    result = await adapter.send("u", retry_content, reply_to="inbound")
+    assert result.success
+    ordinary = [body["markdown"]["content"] for _, path, body in requests if path.endswith("/messages")]
+    assert ordinary == [" missing\n", " missing\n"]
+    assert not adapter._pending_tails
+
+
 async def test_retry_preserves_index_and_reply_sequence(bot):
     adapter, requests, responses = bot
     responses.append(httpx.Response(429, json={"code": 50002}, headers={"Retry-After": "0.01"}))
@@ -117,6 +157,16 @@ async def test_retry_preserves_index_and_reply_sequence(bot):
     assert await frame(adapter, "hello!", end=True)
     assert requests[0] == requests[1]
     assert requests[2][2]["index"] == 1
+
+
+async def test_connect_error_is_retryable_after_qq_request_exhausts_retries(bot):
+    adapter, requests, responses = bot
+    responses.extend(httpx.ConnectError("connection refused") for _ in range(3))
+
+    result = await adapter.send("u", "answer", reply_to="inbound")
+
+    assert not result.success and result.retryable
+    assert requests == [requests[0]] * 3
 
 
 async def test_server_length_and_local_length_leave_no_gap(bot):
@@ -134,6 +184,40 @@ async def test_server_length_and_local_length_leave_no_gap(bot):
     assert requests[-1][2]["markdown"]["content"] == "尾部"
 
 
+@pytest.mark.parametrize("invalid", [None, -1, 1.5, "0", False])
+async def test_invalid_stream_remaining_length_preserves_last_valid_budget(bot, invalid):
+    adapter, requests, responses = bot
+    responses.extend([httpx.Response(200, json={"id": "stream", "remain_msg_len": 3}),
+                      httpx.Response(200, json={"id": "stream", "remain_msg_len": invalid})])
+    await frame(adapter)
+    await frame(adapter, "abc")
+    await frame(adapter, "abcd")
+    assert await frame(adapter, "abcdefgh", end=True)
+    assert [body["content_raw"] for _, _, body in requests[:-1]] == ["abc", "d", "ef"]
+    assert requests[-1][2]["markdown"]["content"] == "gh"
+
+
+async def test_cleanup_closes_other_streams_and_client_even_if_one_close_is_cancelled(bot):
+    adapter, requests, responses = bot
+    second = {"chat_id": "v", "turn_id": "other"}
+    await frame(adapter)
+    await frame(adapter, "one")
+    await frame(adapter, **second)
+    await frame(adapter, "two", **second)
+    cancelled = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+    responses.append(cancelled)
+    adapter._ws = None
+    client = adapter._http_client
+
+    await adapter._cleanup()
+
+    assert client.is_closed and adapter._http_client is None and not adapter._streams
+    assert {path for _, path, body in requests if body["input_state"] == 10} == {
+        "/v2/users/u/stream_messages", "/v2/users/v/stream_messages",
+    }
+
+
 async def test_concurrent_turns_and_cancelled_consumer(bot):
     adapter, requests, _ = bot
     second = {"chat_id": "v", "reply_to": "next", "turn_id": "another"}
@@ -146,6 +230,39 @@ async def test_concurrent_turns_and_cancelled_consumer(bot):
     assert requests[-1][1] == "/v2/users/v/stream_messages"
     assert requests[-1][2]["content_raw"] == "!"
     assert not adapter._streams
+
+
+async def test_followup_retires_previous_typing_task_and_stream_suppresses_whole_chat(bot):
+    adapter, requests, _ = bot
+    source = adapter.build_source(chat_id="u", chat_type="dm", user_id="u")
+    previous = MessageEvent(text="first", source=source, message_id="first")
+    followup = MessageEvent(text="second", source=source, message_id="second")
+    other = MessageEvent(text="other", source=adapter.build_source(chat_id="v", chat_type="dm", user_id="v"),
+                         message_id="other")
+    try:
+        await adapter.on_processing_start(previous)
+        await adapter.on_processing_start(other)
+        previous_task = adapter._typing_tasks["u", "first"]
+        other_task = adapter._typing_tasks["v", "other"]
+        await adapter.on_processing_start(followup)
+        await asyncio.wait_for(asyncio.shield(previous_task), 1)
+        assert ("u", "first") not in adapter._typing_tasks and ("u", "first") not in adapter._typing_due
+        assert not other_task.done()
+        assert [body["msg_id"] for _, _, body in requests] == ["first", "other", "second"]
+
+        await frame(adapter, reply_to="second")
+        await frame(adapter, "answer", reply_to="second")
+        await adapter.stop_typing("u", {"reply_to_message_id": "second"})
+        await adapter.send_typing("u", {"reply_to_message_id": "first"})
+        await adapter.send_typing("u", {"reply_to_message_id": "second"})
+        await adapter.on_processing_complete(previous, ProcessingOutcome.SUCCESS)
+        assert not adapter._typing_tasks["u", "second"].done()
+        assert [body["msg_id"] for _, _, body in requests if body.get("msg_type") == 6] == [
+            "first", "other", "second",
+        ]
+    finally:
+        for event in (previous, followup, other):
+            await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
 
 
 async def test_consumer_tool_overlay_and_authoritative_final(bot):
@@ -231,6 +348,54 @@ async def test_no_empty_message_for_tool_only_consumer(bot):
     assert not requests and not adapter._streams
 
 
+async def test_approval_before_any_text_closes_local_stream_without_using_reply_quota(bot):
+    adapter, requests, _ = bot
+    await adapter.send_typing("u")
+    consumer = GatewayStreamConsumer(adapter, "u", StreamConsumerConfig(chat_type="dm", cursor=""),
+                                     initial_reply_to_id="inbound")
+    task = asyncio.create_task(consumer.run())
+    try:
+        await asyncio.sleep(0)
+        boundary, _ = consumer.close_for_approval_prompt()
+        assert await asyncio.wait_for(boundary, 2)
+        assert not adapter._streams and not adapter._typing_due
+        await adapter.send_typing("u")
+        assert [body["msg_type"] for _, _, body in requests] == [6]
+        assert adapter._limits.replies["u", "inbound"].used == 1
+
+        adapter.resume_typing_for_chat("u")
+        await adapter.send_typing("u")
+        assert [body["msg_seq"] for _, _, body in requests] == [1, 2]
+    finally:
+        consumer.finish()
+        await task
+
+
+async def test_approval_seals_existing_stream_with_the_answer_text(bot):
+    adapter, requests, _ = bot
+    consumer = GatewayStreamConsumer(adapter, "u", StreamConsumerConfig(chat_type="dm", cursor=""),
+                                     initial_reply_to_id="inbound")
+    task = asyncio.create_task(consumer.run())
+    try:
+        consumer.on_delta("Before approval")
+        consumer.on_segment_break()
+        await asyncio.sleep(0.1)
+        boundary, _ = consumer.close_for_approval_prompt()
+        assert await asyncio.wait_for(boundary, 2)
+        assert [body["input_state"] for _, _, body in requests] == [1, 10]
+        assert "".join(body["content_raw"] for _, _, body in requests) == "Before approval"
+    finally:
+        consumer.finish()
+        await task
+
+
+async def test_exact_checkmark_closes_empty_stream_without_posting(bot):
+    adapter, requests, _ = bot
+    await frame(adapter)
+    assert await frame(adapter, "✅", end=True)
+    assert not requests and not adapter._streams
+
+
 async def test_markdown_denied_and_unsupported_stream(bot):
     adapter, requests, responses = bot
     responses.extend([httpx.Response(403, json={"err_code": 40034105}),
@@ -247,20 +412,29 @@ def test_stream_settings_are_validated(extra):
         QQAdapter(PlatformConfig(enabled=True, extra=extra))
 
 
-def test_plugin_settings_and_platform_override(monkeypatch):
+@pytest.mark.parametrize("settings", [None, {"native_streaming": False}])
+def test_plugin_settings_and_platform_override(monkeypatch, settings):
     import importlib
 
     register = importlib.import_module("qqbot_plugin.register")
     monkeypatch.setattr(register, "core_ships_qqbot", lambda: False)
     kwargs = {}
-    settings = {"native_streaming": False}
-    ctx = SimpleNamespace(manifest=SimpleNamespace(config_schema=settings), get_config=settings.get,
+    ctx = SimpleNamespace(manifest=SimpleNamespace(config_schema=settings), get_config=(settings or {}).get,
                           register_platform=kwargs.update)
     register.register(ctx)
     factory = kwargs["adapter_factory"]
-    assert not factory(PlatformConfig()).supports_native_streaming(chat_type="dm")
+    assert factory(PlatformConfig()).supports_native_streaming(chat_type="dm") == (settings is None)
     enabled = factory(PlatformConfig(extra={"native_streaming": True}))
     assert enabled.supports_native_streaming(chat_type="dm")
+
+
+def test_manifest_offers_both_supported_stream_modes():
+    manifest = yaml.safe_load(Path(__file__).resolve().parents[1].joinpath("plugin.yaml").read_text(encoding="utf-8"))
+    mode = manifest["config_schema"]["input_mode"]
+    assert mode["choices"] == ["append", "replace"]
+    assert mode["label"] and mode["default"] in mode["choices"]
+    for choice in mode["choices"]:
+        assert QQAdapter(PlatformConfig(extra={"input_mode": choice}))._stream_mode == choice
 
 
 async def test_passive_window_and_proactive_approval(bot):
@@ -309,6 +483,26 @@ async def test_typing_failure_does_not_hold_up_content(bot):
     assert [r[2]["msg_type"] for r in requests] == [6, 2]
 
 
+async def test_short_typing_interval_records_timeout_before_gateway_cancels_tick(bot):
+    adapter, requests, responses = bot
+    adapter._refresh_interval = 1
+    first = asyncio.get_running_loop().create_future()
+    second = asyncio.get_running_loop().create_future()
+    responses.extend([first, second])
+    async with asyncio.timeout(4):
+        task = asyncio.create_task(adapter._keep_typing("u"))
+        try:
+            while adapter._typing_due.get(("u", "inbound"), (0, 0))[1] < 2:
+                await asyncio.sleep(0.02)
+            due, _ = adapter._typing_due["u", "inbound"]
+            assert due - time.monotonic() > 1
+            assert first.cancelled() and second.cancelled()
+            assert [body["msg_type"] for _, _, body in requests] == [6, 6]
+        finally:
+            task.cancel()
+            await task
+
+
 async def test_concurrent_replies_and_http_backoff(bot):
     adapter, requests, responses = bot
     responses.append(httpx.Response(429, json={"code": 50002}, headers={"Retry-After": "0.01"}))
@@ -325,6 +519,16 @@ def test_passive_reservations(kind, chat, limit):
     assert [limits.reserve(kind, chat, "id")["msg_seq"] for _ in range(limit)] == list(range(1, limit + 1))
     assert not limits.reserve(kind, chat, "id")
     assert limits.reserve(kind, chat, "new")["msg_seq"] == 1
+
+
+def test_expiring_unknown_anchor_prevents_new_passive_window():
+    limits = MessageLimits([])
+    limits.expire("u", "unknown")
+    limits.received("u", "unknown", time.time())
+
+    assert limits.expired("u", "unknown")
+    assert limits.reserve("c2c", "u", "unknown") == {}
+    assert limits.reserve("c2c", "v", "unknown")["msg_seq"] == 1
 
 
 async def test_proactive_limits_per_recipient_and_endpoint(monkeypatch):

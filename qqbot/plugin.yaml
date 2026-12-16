@@ -21,7 +21,7 @@ config_schema:
   input_second:
     type: int
     default: 60
-    description: "QQ typing duration in seconds, at most 60 and greater than refresh_interval."
+    description: "QQ typing duration in seconds, from 2 to 60 and greater than refresh_interval."
   refresh_interval:
     type: int
     default: 15
@@ -33,6 +33,8 @@ config_schema:
   input_mode:
     type: str
     default: append
+    choices: [append, replace]
+    label: Stream input mode
     description: "QQ stream input mode, append or replace."
   admin_groups:
     type: list

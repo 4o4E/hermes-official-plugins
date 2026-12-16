@@ -216,7 +216,7 @@ def register(ctx) -> None:
     kwargs = platform_kwargs()
     # The manifest editor stores settings under plugins.entries.qqbot.settings.
     # Bind them to this profile's factory. Explicit platform extras take precedence.
-    schema = getattr(getattr(ctx, "manifest", None), "config_schema", {})
+    schema = getattr(getattr(ctx, "manifest", None), "config_schema", None) or {}
     settings = {k: v for k in schema if (v := ctx.get_config(k)) is not None}
     if settings:
         kwargs["adapter_factory"] = partial(QQAdapter, settings=settings)

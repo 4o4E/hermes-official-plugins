@@ -40,7 +40,7 @@ class MessageLimits:
         self.replies.setdefault((chat, msg_id), Reply(min(timestamp, time.time()) + 3600))
 
     def expire(self, chat: str, msg_id: str) -> None:
-        self.replies[chat, msg_id].expires = time.time()
+        self.replies.setdefault((chat, msg_id), Reply(0)).expires = time.time()
 
     def expired(self, chat: str, msg_id: str) -> bool:
         reply = self.replies.get((chat, msg_id))

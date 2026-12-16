@@ -159,6 +159,14 @@ async def test_typing_configuration_defaults_to_sixty_second_input():
     assert adapter._api_request.await_args.args[2]["input_notify"]["input_second"] == 60
 
 
+async def test_typing_duration_lower_bound():
+    with pytest.raises(ValueError, match="input_second must be an integer from 2 to 60"):
+        _adapter(input_second=1, refresh_interval=1)
+    adapter = _adapter(input_second=2, refresh_interval=1)
+    await adapter.send_typing("chat-1")
+    assert adapter._api_request.await_args.args[2]["input_notify"]["input_second"] == 2
+
+
 async def test_platform_typing_indicator_disables_qq_typing():
     from qqbot_plugin.adapter import QQAdapter
 

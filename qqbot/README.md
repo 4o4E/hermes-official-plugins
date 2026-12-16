@@ -127,7 +127,7 @@ Explicit platform settings take precedence. Restart the gateway after changing t
 | Setting | Default | Behavior |
 |---|---|---|
 | `typing_enabled` | `true` | Enable private typing notices. Hermes also requires `platforms.qqbot.typing_indicator` to be enabled. |
-| `input_second` | `60` | Integer notice duration in seconds, up to 60. |
+| `input_second` | `60` | Integer notice duration in seconds, from 2 to 60 and greater than `refresh_interval`. |
 | `refresh_interval` | `15` | Positive integer seconds below `input_second`. Renewal runs on the next Hermes typing tick. |
 | `native_streaming` | `true` | Allow native private replies. Set to `false` for clients unable to display streams. |
 | `input_mode` | `append` | Send the new suffix with `append` or the cumulative text with `replace`. Both preserve the accepted prefix. |
@@ -165,6 +165,8 @@ and guild channels use ordinary delivery. Their APIs do not offer these C2C indi
   Longer rate limits are reported to Hermes. A denied proactive send or exhausted quota can prevent delivery.
 - QQ acknowledges server acceptance. It supplies no client rendering receipt. A lost HTTP response
   leaves delivery uncertain, and a client that silently ignores a successful stream cannot be detected.
+- Hermes uses `✅` to close a stream with no answer text. If the entire answer is exactly `✅` and
+  no text has been streamed, QQ Bot treats it as that placeholder and sends no message.
 
 ## Inline approvals and update prompts
 

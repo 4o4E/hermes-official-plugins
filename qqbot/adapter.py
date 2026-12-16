@@ -176,8 +176,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._typing_enabled = extra.get("typing_enabled", True) and getattr(config, "typing_indicator", True)
         self._input_second = extra.get("input_second", 60)
         self._refresh_interval = extra.get("refresh_interval", 15)
-        if type(self._input_second) is not int or not 1 <= self._input_second <= 60:
-            raise ValueError("qqbot input_second must be an integer from 1 to 60")
+        if type(self._input_second) is not int or not 2 <= self._input_second <= 60:
+            raise ValueError("qqbot input_second must be an integer from 2 to 60")
         if type(self._refresh_interval) is not int or not 0 < self._refresh_interval < self._input_second:
             raise ValueError("qqbot refresh_interval must be a positive integer below input_second")
         self.SUPPORTS_NATIVE_STREAMING = extra.get("native_streaming", True)
@@ -303,7 +303,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._typing_due.clear()
         self._pending_tails.clear()
         if self._streams:
-            await asyncio.gather(*(s.close(self) for s in self._streams.values()))
+            await asyncio.gather(*(s.close(self) for s in self._streams.values()), return_exceptions=True)
         self._streams.clear()
         await self._close_ws()
         if self._http_client:
@@ -1533,7 +1533,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=True)
 
         pending = self._pending_tails.get((chat_id, reply_to))
-        if pending and pending[0] == content:
+        if pending and pending[0] == content.strip():
             return await self._send_tail(chat_id, reply_to, content, pending[1])
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
         guild = self._guess_chat_type(chat_id) == "guild"
@@ -1560,7 +1560,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._pending_tails.pop(key, None)
         else:
             delivered = (result.raw_response or {}).get("delivered_chunks", 0)
-            self._pending_tails[key] = original, chunks[delivered:]
+            # Hermes strips the final answer before retrying normal delivery.
+            self._pending_tails[key] = original.strip(), chunks[delivered:]
         return result
 
     async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
@@ -1574,7 +1575,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                               retry_after=exc.retry_after or None)
         except (RuntimeError, ValueError, httpx.HTTPError) as exc:
             return SendResult(success=False, error=str(exc) or type(exc).__name__,
-                              retryable=isinstance(exc, httpx.ConnectError))
+                              retryable=isinstance(exc, httpx.ConnectError)
+                              or isinstance(exc.__cause__, httpx.ConnectError))
 
     @staticmethod
     def _rest_path(chat_type: str, target_id: str, endpoint: str) -> str:
@@ -1847,11 +1849,19 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return {**(metadata or {}), "reply_to_message_id": anchor}
 
     def _start_typing_refresh(self, event, interrupt_event, metadata):
-        if not self._typing_enabled or event.internal or self._guess_chat_type(event.source.chat_id) != "c2c":
+        chat_id = event.source.chat_id
+        if not self._typing_enabled or event.internal or self._guess_chat_type(chat_id) != "c2c":
             return None
         task = super()._start_typing_refresh(event, interrupt_event, metadata)
         if task is not None:
-            self._typing_tasks[event.source.chat_id, event.message_id] = task
+            # An in-band follow-up starts before its preceding turn exits.
+            for key in list(self._typing_tasks):
+                if key[0] == chat_id:
+                    self._typing_tasks.pop(key).cancel()
+            for key in list(self._typing_due):
+                if key[0] == chat_id and key[1] != event.message_id:
+                    self._typing_due.pop(key)
+            self._typing_tasks[chat_id, event.message_id] = task
         return task
 
     async def on_processing_start(self, event: MessageEvent) -> None:
@@ -1878,7 +1888,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         key = chat_id, msg_id
         now = time.monotonic()
         due, failures = self._typing_due.get(key, (0, 0))
-        if now < due or any(s.chat == chat_id and s.reply_to == msg_id and s.generating
+        if now < due or any(s.chat == chat_id and s.generating
                             for s in self._streams.values()):
             return
         # Claim this tick before I/O. A concurrent progress callback must not
@@ -1890,7 +1900,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             "input_notify": {"input_type": 1, "input_second": self._input_second},
         }
         try:
-            async with asyncio.timeout(1.25):
+            # Record failures before Hermes' per-tick timeout cancels the request.
+            async with asyncio.timeout(min(1.25, self._refresh_interval - 0.35)):
                 await self._message_request("c2c", chat_id, body)
         except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
             if key in self._typing_due:
@@ -1920,6 +1931,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if stream is None:
             return False
         try:
+            # Hermes supplies this placeholder when approval precedes any text.
+            if finalize and not stream.stream_id and not stream.accepted and text == "⏸ 等待审批中...":
+                self.pause_typing_for_chat(chat_id)
+                await stream.close(self)
+                return True
             if finalize and (not text or (text == "✅" and not stream.accepted)):
                 await stream.close(self)
                 return True
@@ -1931,7 +1947,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         finally:
             if finalize:
                 self._streams.pop(key, None)
-                await self.stop_typing(chat_id, {"reply_to_message_id": reply_to})
+                await self.stop_typing(chat_id, {"reply_to_message_id": stream.reply_to})
 
     async def on_processing_complete(self, event: MessageEvent, outcome) -> None:
         """A stale/cancelled consumer may exit without a final native frame."""
