@@ -1896,8 +1896,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Claim this tick before I/O. A concurrent progress callback must not
         # send a second notification, even when the first request times out.
         self._typing_due[key] = now + self._refresh_interval, 0
+        # Active input_notify (no msg_id/msg_seq): QQ accepts it and shows the
+        # single top "对方正在输入…" state without the extra left-side dots
+        # bubble that passive input_notify renders; it also leaves all passive
+        # reply slots for the actual answer/stream.
         body = {
-            **self._limits.reserve("c2c", chat_id, msg_id, typing=True),
             "msg_type": MSG_TYPE_INPUT_NOTIFY,
             "input_notify": {"input_type": 1, "input_second": self._input_second},
         }

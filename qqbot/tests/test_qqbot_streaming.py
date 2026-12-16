@@ -67,16 +67,14 @@ async def test_stream_protocol_and_typing_handoff(bot, mode):
     assert await frame(adapter, "你好，")
     assert await frame(adapter, "你好，世界", end=True)
     assert not adapter._streams and not adapter._typing_due
-    assert requests[0][2]["msg_type"] == 6
-    assert requests[0][2]["msg_seq"] == 1
-    assert [r[:2] for r in requests if r[2].get("msg_type") == 6] == [
-        ("POST", "/v2/users/u/messages"),
-    ] * 2
+    typing = [r[2] for r in requests if r[2].get("msg_type") == 6]
+    assert len(typing) == 2
+    assert all("msg_id" not in b and "msg_seq" not in b for b in typing)
     frames = [body for _, path, body in requests if path.endswith("/stream_messages")]
     assert [f["input_state"] for f in frames] == [1, 1, 10]
     assert [f["index"] for f in frames] == [0, 1, 2]
     assert [f.get("stream_msg_id") for f in frames] == [None, "first", "next"]
-    assert all(f["msg_seq"] == 2 and f["msg_id"] == "inbound" for f in frames)
+    assert all(f["msg_seq"] == 1 and f["msg_id"] == "inbound" for f in frames)
     assert all(f["input_mode"] == mode and f["content_type"] == "markdown" for f in frames)
     expected = ["你好", "，", "世界"] if mode == "append" else ["你好", "你好，", "你好，世界"]
     assert [f["content_raw"] for f in frames] == expected
@@ -94,6 +92,19 @@ async def test_stream_strips_hermes_cursor_from_interim_frames(bot):
     assert [f["input_state"] for f in frames] == [1, 1, 10]
     assert all("▉" not in f["content_raw"] for f in frames)
     assert not any(method == "DELETE" for method, _, _ in requests)
+
+
+async def test_stream_strips_leading_newlines_like_final_response(bot):
+    adapter, requests, responses = bot
+    responses.extend([httpx.Response(200, json={"id": "s1"}) for _ in range(4)])
+    await frame(adapter)
+    assert await frame(adapter, "\n\n好，流式输出 ▉")
+    assert await frame(adapter, "好，流式输出和输入中状态都正常了。", end=True)
+    frames = [body for _, path, body in requests if path.endswith("/stream_messages")]
+    assert [f["content_raw"] for f in frames] == ["好，流式输出", "和输入中状态都正常了。"]
+    assert [f["input_state"] for f in frames] == [1, 10]
+    assert not any(method == "DELETE" for method, _, _ in requests)
+    assert not any(path.endswith("/messages") for _, path, _ in requests)
 
 
 async def test_zero_remaining_length_does_not_end_stream(bot):
@@ -292,7 +303,9 @@ async def test_followup_retires_previous_typing_task_and_stream_suppresses_whole
         await asyncio.wait_for(asyncio.shield(previous_task), 1)
         assert ("u", "first") not in adapter._typing_tasks and ("u", "first") not in adapter._typing_due
         assert not other_task.done()
-        assert [body["msg_id"] for _, _, body in requests] == ["first", "other", "second"]
+        assert [path for _, path, body in requests if body.get("msg_type") == 6] == [
+            "/v2/users/u/messages", "/v2/users/v/messages", "/v2/users/u/messages",
+        ]
 
         await frame(adapter, reply_to="second")
         await frame(adapter, "answer", reply_to="second")
@@ -301,9 +314,8 @@ async def test_followup_retires_previous_typing_task_and_stream_suppresses_whole
         await adapter.send_typing("u", {"reply_to_message_id": "second"})
         await adapter.on_processing_complete(previous, ProcessingOutcome.SUCCESS)
         assert not adapter._typing_tasks["u", "second"].done()
-        typing_ids = [body["msg_id"] for _, _, body in requests if body.get("msg_type") == 6]
-        assert typing_ids[:3] == ["first", "other", "second"]
-        assert "first" in typing_ids[3:]
+        typing = [body for _, _, body in requests if body.get("msg_type") == 6]
+        assert len(typing) >= 4 and all("msg_id" not in body for body in typing)
     finally:
         for event in (previous, followup, other):
             await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
@@ -405,11 +417,12 @@ async def test_approval_before_any_text_closes_local_stream_without_using_reply_
         assert not adapter._streams and not adapter._typing_due
         await adapter.send_typing("u")
         assert [body["msg_type"] for _, _, body in requests] == [6]
-        assert adapter._limits.replies["u", "inbound"].used == 1
+        assert ("u", "inbound") not in adapter._limits.replies
 
         adapter.resume_typing_for_chat("u")
         await adapter.send_typing("u")
-        assert [body["msg_seq"] for _, _, body in requests] == [1, 2]
+        typing = [body for _, _, body in requests if body.get("msg_type") == 6]
+        assert len(typing) == 2 and all("msg_seq" not in body for body in typing)
     finally:
         consumer.finish()
         await task
@@ -510,12 +523,12 @@ async def test_typing_reserves_passive_slot_for_final_and_shared_media_sequence(
     for _ in range(4):
         await adapter.send_typing("u")
         await adapter.stop_typing("u")
-    assert [req[2].get("msg_seq") for req in requests] == [1, 2, 3, None]
+    assert all(req[2].get("msg_seq") is None and "msg_id" not in req[2] for req in requests)
     responses.append(httpx.Response(200, json={"file_info": "image"}))
     result = await adapter.send_image("u", "https://example.org/image.png", reply_to="inbound")
-    assert result.success and requests[-1][2]["msg_seq"] == 4
+    assert result.success and requests[-1][2]["msg_seq"] == 1
     assert (await adapter.send("u", "tail", reply_to="inbound")).success
-    assert "msg_id" not in requests[-1][2]
+    assert requests[-1][2]["msg_seq"] == 2
 
 
 async def test_typing_failure_does_not_hold_up_content(bot):

@@ -82,7 +82,7 @@ class QQStream:
     async def push(self, adapter: QQAdapter, original: str, finalize: bool) -> bool:
         # Hermes can temporarily close a code fence or append a tool overlay.
         # QQ cannot remove either after publication. Hold the changing tail.
-        text = adapter.format_message(strip_stream_cursor(original))
+        text = adapter.format_message(strip_stream_cursor(original)).lstrip()
         if not finalize and text:
             text = text.partition("\n\n---\n")[0].rstrip("`\n")
             # A progress-only frame has no separator. Hermes prefixes these

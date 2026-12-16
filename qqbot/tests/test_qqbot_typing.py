@@ -30,7 +30,7 @@ async def test_typing_sends_first_input_immediately_with_latest_message_and_dura
     method, path, body = adapter._api_request.await_args.args
     assert (method, path) == ("POST", "/v2/users/chat-1/messages")
     assert body["msg_type"] == 6
-    assert body["msg_id"] == "m1"
+    assert "msg_id" not in body and "msg_seq" not in body
     assert body["input_notify"] == {"input_type": 1, "input_second": 7}
 
 
@@ -42,7 +42,8 @@ async def test_new_inbound_message_can_refresh_immediately():
 
     await adapter.send_typing("chat-1", metadata={"reply_to_message_id": "m2"})
 
-    assert adapter._api_request.await_args.args[2]["msg_id"] == "m2"
+    adapter._api_request.assert_awaited_once()
+    assert adapter._api_request.await_args.args[2]["msg_type"] == 6
 
 
 async def test_keep_typing_refreshes_periodically_and_stops_on_event():
@@ -83,7 +84,7 @@ async def test_typing_refreshes_are_isolated_between_chats():
     calls = adapter._api_request.await_args_list
     assert [call.args[1] for call in calls] == [
         "/v2/users/chat-1/messages", "/v2/users/chat-2/messages"]
-    assert [call.args[2]["msg_id"] for call in calls] == ["m1", "other-message"]
+    assert all(call.args[2]["msg_type"] == 6 and "msg_id" not in call.args[2] for call in calls)
 
 
 async def test_typing_recovers_after_send_error_and_transport_reconnect():
@@ -124,23 +125,7 @@ async def test_repeated_errors_back_off_only_the_affected_turn(monkeypatch):
     await adapter.send_typing("chat-1", metadata={"reply_to_message_id": "new"})
     now += 15
     await adapter.send_typing("chat-1")
-    assert [call.args[2]["msg_id"] for call in adapter._api_request.await_args_list] == ["m1", "m1", "new", "m1"]
-
-
-async def test_typing_falls_back_to_active_after_passive_expired():
-    from qqbot_plugin.delivery import QQAPIError
-
-    adapter = _adapter()
-    adapter._api_request = AsyncMock(side_effect=[QQAPIError(400, 40034128, "expired"), {}])
-
-    await adapter.send_typing("chat-1", metadata={"reply_to_message_id": "m1"})
-
-    assert adapter._api_request.await_count == 2
-    first = adapter._api_request.await_args_list[0].args[2]
-    second = adapter._api_request.await_args_list[1].args[2]
-    assert first["msg_id"] == "m1" and first["msg_type"] == 6
-    assert "msg_id" not in second and "msg_seq" not in second and second["msg_type"] == 6
-    assert adapter._limits.expired("chat-1", "m1")
+    assert [call.args[2]["msg_type"] for call in adapter._api_request.await_args_list] == [6, 6, 6, 6]
 
 
 @pytest.mark.parametrize(
@@ -205,7 +190,8 @@ async def test_gateway_turn_releases_typing_and_orphaned_stream(outcome):
     running = asyncio.Event()
 
     async def handler(inbound):
-        assert adapter._api_request.await_args.args[2]["msg_id"] == inbound.message_id
+        assert adapter._api_request.await_args.args[2]["msg_type"] == 6
+        assert "msg_id" not in adapter._api_request.await_args.args[2]
         await adapter.send_stream_frame("", chat_id="chat-1", turn_id="turn", reply_to=inbound.message_id)
         running.set()
         if outcome == "cancel":
