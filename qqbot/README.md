@@ -135,6 +135,12 @@ Explicit platform settings take precedence. Restart the gateway after changing t
 
 Model streaming needs a Hermes version with the native stream consumer, global `streaming.enabled: true`
 and a transport other than `off`. The global switch also affects other platforms.
+With Hermes support for per-message native streams, each assistant message in a private chat gets its
+own QQ stream. A tool boundary finishes the preceding message, and the next assistant message gets a
+new stream and reply sequence. For Hermes checkouts without this support, apply
+[`patches/hermes-native-stream-per-segment.patch`](patches/hermes-native-stream-per-segment.patch)
+from the Hermes source directory. The patch enables this behavior for adapters that request it.
+
 `display.platforms.qqbot.streaming: false` disables model deltas on QQ. Hermes controls tool progress
 and interim commentary separately. For typing and answer text alone, set `tool_progress: "off"` and
 `interim_assistant_messages: false` under `display.platforms.qqbot`. The plugin posts no periodic text.
@@ -151,9 +157,9 @@ and guild channels use ordinary delivery. Their APIs do not offer these C2C indi
 - If QQ rejects streaming, the final answer goes through ordinary messages. After partial acceptance the
   plugin closes the stream and sends only the unconfirmed suffix. The same rule applies at QQ's
   `remain_msg_len` limit or 4,000 characters. Longer tails use Hermes Markdown chunking.
-  If the final answer changes an accepted prefix, the plugin attempts to recall the preview and hands
-  the complete answer to Hermes for ordinary delivery. Only that send can confirm the corrected
-  answer. A failed recall can leave the old preview visible.
+  If the final version of a message changes an accepted prefix, the plugin closes the stream and hands
+  that message's complete corrected text to Hermes for ordinary delivery. Earlier assistant messages
+  stay in the chat, and Hermes confirms the final reply using its own delivery result.
 - [QQ reply limits](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)
   allow 4 private replies or 5 group replies per incoming message within 60 minutes, increased to 50
   for eligible groups. Input notices conservatively count toward the budget and leave one passive reply

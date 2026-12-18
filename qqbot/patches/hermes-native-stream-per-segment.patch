@@ -1,0 +1,190 @@
+--- a/agent/turn_tool_round.py
++++ b/agent/turn_tool_round.py
+@@ -199,13 +199,13 @@
+         agent._emit_diagnostic_status(f"⚠️ Tool guardrail halted {decision.tool_name}: {decision.code}")
+         append_message(messages, {"role": "assistant", "content": final_response})
+         # Emit the halt so it isn't mistaken for a crash; the stream callback is still
+-        # alive, so SSE/TUI clients see the explanation. A held turn shows it as the final only.
++        # alive, so SSE/TUI clients see the explanation. Turn completion closes
++        # this final message. A tool boundary would classify it as interim.
+         if final_response:
+             agent._safe_print(f"\n{final_response}\n")
+             if agent.stream_delta_callback and not getattr(agent, "_hold_stream", False):
+                 with suppress(Exception):
+                     agent.stream_delta_callback(final_response)
+-                    agent.stream_delta_callback(None)
+         return _verdict("break")
+
+     # Reset per-turn retry counters so one truncation can't poison the turn.
+--- a/gateway/stream_consumer.py
++++ b/gateway/stream_consumer.py
+@@ -116,6 +116,8 @@
+     # is answered out of the OLD tombstone and dropped.  49 bits stays inside JS 2^53.
+     _draft_id_counter: int = secrets.randbits(49)
+
++    SUPPORTS_NATIVE_STREAM_PER_SEGMENT = True
++
+     def __init__(
+         self,
+         adapter: Any,
+@@ -185,6 +187,7 @@
+         # mute a healthy destination on a later turn.
+         self._egress_declined = False
+         self._use_native_streaming = False
++        self._native_stream_per_segment = False
+         self._native_stream_opened = False  # seed sent: bubble open, zero content
+         self._native_last_pushed_len = 0    # throttle under WeCom's 30 frames/min
+         # Boundary state from close_for_approval_prompt() (boundaries are processed
+@@ -356,6 +359,8 @@
+         target = self._display_payload(final_text)
+         if not target:
+             return None
++        if self._native_stream_per_segment:
++            return self._delivered_final_text == target
+         if self._delivered_final_text is not None:
+             # A segment break / commentary may have delivered it under another record.
+             return (self._delivered_final_text.strip() == target
+@@ -393,6 +398,8 @@
+         finalized segments always count; the visible prefix only once ``_already_sent`` (a draft frame
+         sets ``_last_sent_text`` but is ephemeral — a failed finalize send after it must still fall
+         back to the gateway's real final send, same gate as ``delivered_final_matches``)."""
++        if self._native_stream_per_segment:
++            return self.delivered_final_matches(text) is True
+         seen = [*self._delivered_commentary_texts, *self._delivered_segment_texts]
+         if self._already_sent:
+             seen.append(self._visible_prefix())
+@@ -688,7 +695,11 @@
+     async def _start_transports(self) -> None:
+         """Resolve native/draft transport; native wins (adapters declaring it can't edit).
+         The empty seed frame shows "typing" before the first token; on failure → edit path."""
+-        self._use_native_streaming = self._resolve_native_streaming()
++        segment_streaming = getattr(type(self.adapter), "NATIVE_STREAM_PER_SEGMENT", False) is True
++        self._use_native_streaming = (
++            (not segment_streaming or self.stream_deltas_enabled) and self._resolve_native_streaming()
++        )
++        self._native_stream_per_segment = self._use_native_streaming and segment_streaming
+         if self._use_native_streaming:
+             logger.debug("Stream consumer using native-stream transport (chat=%s)", self.chat_id)
+             if await self._try_seed_frame("Native streaming seed frame raised; disabling native",
+@@ -779,7 +790,12 @@
+         ownership).  Split delivery: wholesale adoption would repeat sealed heads, refusing
+         makes the gateway resend the ENTIRE body — so append only the suffix when the final
+         strictly prefix-extends the ledger."""
+-        if self._ceiling_adopt_final(final_raw) or not (self._accumulated or self._message_id or self._last_sent_text):
++        if self._ceiling_adopt_final(final_raw):
++            return
++        if self._native_stream_per_segment and not self._turn_split_delivery:
++            self._accumulated = self._stream_ledger = final_raw
++            return
++        if not (self._accumulated or self._message_id or self._last_sent_text):
+             return
+         if self._adopt_recovered_reply(final_raw):
+             return
+@@ -992,8 +1008,11 @@
+         # Segment break finalizes so platforms needing explicit closure (e.g. AI
+         # Cards) don't leave the segment stuck loading; it closes a preamble, not the
+         # answer.
++        finalize = tick.got_done or tick.got_segment_break or (
++            self._native_stream_per_segment and tick.commentary_text is not None
++        )
+         tick.update_visible = await self._send_or_edit(
+-            display_text, finalize=tick.got_done or tick.got_segment_break,
++            display_text, finalize=finalize,
+             is_turn_final=tick.got_done, redacted=True)
+         self._last_edit_time = time.monotonic()
+         # Lines stay in _tool_progress_lines for the next compose.
+@@ -1065,7 +1084,7 @@
+     def _cumulative_transport(self) -> bool:
+         """Stream-is-the-message drafts and WeCom native: one append-only stream per turn."""
+         stream_draft = self._stream_is_message() and self._use_draft_streaming
+-        return stream_draft or self._use_native_streaming
++        return stream_draft or (self._use_native_streaming and not self._native_stream_per_segment)
+
+     async def _deliver_commentary(self, commentary_text: str) -> None:
+         """Post commentary as its own message.  Cumulative transports keep the stream going —
+@@ -1074,7 +1093,10 @@
+         if not cumulative:
+             await self._ceiling_segment_end()  # a reply being handed off as a file is complete here
+             self._reset_segment_state()
+-        await self._send_commentary(commentary_text)
++        if self._use_native_streaming and self._native_stream_per_segment:
++            await self._send_or_edit(commentary_text, finalize=True, is_turn_final=False)
++        else:
++            await self._send_commentary(commentary_text)
+         self._last_edit_time = time.monotonic()
+         if not cumulative:
+             self._reset_segment_state()
+@@ -1088,6 +1110,11 @@
+         continuation goes out once via _send_fallback_final."""
+         if self._cumulative_transport():
+             return
++        if self._use_native_streaming and self._native_stream_per_segment:
++            # Native finalize already ran this message's ordinary fallback if needed.
++            # The next segment starts with its own delivery state.
++            self._reset_segment_state()
++            return
+         await self._ceiling_segment_end(tick)
+         # If the segment-break edit or send didn't land (flood control / fallback mode, or a
+         # failed first send of a split tail with no message id yet), _accumulated holds unseen
+--- a/gateway/stream_consumer_transport.py
++++ b/gateway/stream_consumer_transport.py
+@@ -376,7 +376,7 @@
+         # (#99026).  Turn finals are exempt: a short complete answer must be delivered.
+         # Tradeoff: on non-cumulative transports the held preamble is DROPPED, not
+         # carried — _end_segment sees update_visible=True and resets the segment.
+-        preamble_finalize = finalize and not is_turn_final
++        preamble_finalize = finalize and not is_turn_final and not self._native_stream_per_segment
+         if (self._message_id is None and len(visible_stripped) < self._MIN_NEW_MSG_CHARS
+                 and (preamble_finalize or (self.cfg.cursor and self.cfg.cursor in text))):
+             # Mid-stream: accumulate more.  Segment-break finalize: dropped (see above).
+@@ -422,9 +422,9 @@
+             logger.info("[latency] Re-opened native stream after boundary "
+                         "(turn=%s, waited for first delta)", self._turn_id)
+
+-        # WeCom renders each finalize as a separate bubble: only the turn-final and
+-        # boundaries close the stream, not segment breaks.
+-        finalize = finalize and is_turn_final
++        # Cumulative native transports seal only at the end of the turn.
++        finalize = finalize and (is_turn_final or self._native_stream_per_segment)
++        turn_final = finalize and is_turn_final
+         if not finalize and text == self._last_sent_text:
+             return True  # unchanged — skip
+
+@@ -432,23 +432,31 @@
+         # renders the bytes before the ack, so a gateway join-cancel mid-wait must not
+         # strand final_content_delivered=False and duplicate the send (docs/rca-wecom-
+         # stream-final-ack-timeout-duplicate.md).  A definitive failure rolls it back.
+-        if finalize:
++        if turn_final and not self._native_stream_per_segment:
+             self._mark_final_delivered(record=text)  # recorded: stale frame can't suppress
+-        if await self._try_frame(self._send_frame(text, finalize=finalize),
+-                                 "send_stream_frame raised, disabling native streaming: %s"):
++        delivered = await self._try_frame(self._send_frame(text, finalize=finalize), "send_stream_frame raised: %s")
++        if finalize and self._native_stream_per_segment:
++            self._close_native_state()
++        if delivered:
+             self._already_sent = True
+             self._last_sent_text = text
+             self._native_last_pushed_len = len(text)
+-            if finalize:
+-                self._mark_final_delivered()
++            if turn_final:
++                self._mark_final_delivered(record=text if self._native_stream_per_segment else None)
+             return True
+
+         # Definitive failure: roll back the optimistic mark so the edit/send
+         # fallback delivers exactly once.
+-        if finalize:
++        if turn_final:
+             self._final_response_sent = False
+             self._final_content_delivered = False
+             self._delivered_final_text = None
++        if finalize and self._native_stream_per_segment:
++            # This frame closed the adapter's per-message state. Fall through to
++            # an ordinary send for this message, keeping native available to the next.
++            if turn_final:
++                self._use_native_streaming = False
++            return None
+         # Subsequent frames take the edit/send fallback; the adapter marks the chat
+         # expired so it doesn't retry the dead stream.
+         self._use_native_streaming = False

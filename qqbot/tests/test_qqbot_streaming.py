@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +51,25 @@ async def bot():
 async def frame(adapter, content="", *, end=False, **route):
     return await adapter.send_stream_frame(
         content, finalize=end, **{"chat_id": "u", "turn_id": "turn", "reply_to": "inbound", **route})
+
+
+@pytest.fixture
+def qq_http(monkeypatch):
+    @asynccontextmanager
+    async def connect(handler, *, mode="append"):
+        app = web.Application()
+        app.router.add_route("*", "/v2/users/u/{endpoint:.*}", handler)
+        adapter = QQAdapter(PlatformConfig(enabled=True, extra={"input_mode": mode}))
+        adapter._access_token = "test"
+        adapter._token_expires_at = time.time() + 600
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        async with TestServer(app) as server, httpx.AsyncClient(trust_env=False) as client:
+            monkeypatch.setattr(adapter_module, "API_BASE", str(server.make_url("")).rstrip("/"))
+            adapter._http_client = client
+            yield adapter
+
+    return connect
 
 
 @pytest.mark.parametrize("mode", ["append", "replace"])
@@ -137,15 +157,14 @@ async def test_final_with_trimmed_trailing_space_finalizes_without_duplicate(bot
 
 
 @pytest.mark.parametrize(
-    "mode, final, recall_error, send_error",
+    "mode, final, send_error",
     [
-        ("append", "原先的预览，继续补齐", False, False),
-        ("replace", "修正后的最终答复", False, False),
-        ("append", "修正后的最终答复", True, False),
-        ("append", "修正后的最终答复", True, True),
+        ("append", "原先的预览，继续补齐", False),
+        ("replace", "修正后的最终答复", False),
+        ("append", "修正后的最终答复", True),
     ],
 )
-async def test_consumer_reconciles_final_over_http(monkeypatch, caplog, mode, final, recall_error, send_error):
+async def test_consumer_reconciles_current_message_over_http(qq_http, mode, final, send_error):
     preview = "原先的预览"
     stream_path = "/v2/users/u/stream_messages"
     message_path = "/v2/users/u/messages"
@@ -161,34 +180,19 @@ async def test_consumer_reconciles_final_over_http(monkeypatch, caplog, mode, fi
             started.set()
             return web.json_response({"id": "stream"})
         if request.method == "DELETE":
-            if recall_error:
-                return web.json_response({"code": 40061001, "message": "请求参数无效"}, status=400)
-            return web.Response()
+            return web.Response(status=405)
         ordinary_delivery_flags.append(consumer.final_content_delivered)
         if send_error and len(ordinary_delivery_flags) == 1:
             return web.json_response({"code": 40034105}, status=403)
         ordinary_delivered.append(body["markdown"]["content"])
         return web.json_response({"id": "final"})
 
-    app = web.Application()
-    app.router.add_post(stream_path, handle)
-    app.router.add_post(message_path, handle)
-    app.router.add_delete(f"{message_path}/stream", handle)
-    adapter = QQAdapter(PlatformConfig(enabled=True, extra={"input_mode": mode}))
-    adapter._access_token = "test"
-    adapter._token_expires_at = time.time() + 600
-    adapter._running = True
-    adapter._ws = SimpleNamespace(closed=False)
-    consumer = GatewayStreamConsumer(adapter, "u", StreamConsumerConfig(chat_type="dm", cursor=""),
-                                     initial_reply_to_id="inbound")
-
-    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False) as client:
-        monkeypatch.setattr(adapter_module, "API_BASE", str(server.make_url("")).rstrip("/"))
-        adapter._http_client = client
+    async with qq_http(handle, mode=mode) as adapter:
+        config = StreamConsumerConfig(chat_type="dm", cursor="")
+        consumer = GatewayStreamConsumer(adapter, "u", config, initial_reply_to_id="inbound")
         task = asyncio.create_task(consumer.run())
         try:
             consumer.on_delta(preview)
-            consumer.on_segment_break()
             await asyncio.wait_for(started.wait(), 2)
             consumer.finish(final)
             await asyncio.wait_for(task, 3)
@@ -207,7 +211,7 @@ async def test_consumer_reconciles_final_over_http(monkeypatch, caplog, mode, fi
             assert consumer.final_content_delivered
             assert consumer.delivered_final_matches(final)
 
-    assert ("40061001" in caplog.text) == recall_error
+    assert all(method == "POST" for method, _, _ in requests)
     frames = [body for _, path, body in requests if path == stream_path]
     assert [body["input_state"] for body in frames] == [1, 10]
     assert [body["index"] for body in frames] == [0, 1]
@@ -219,12 +223,106 @@ async def test_consumer_reconciles_final_over_http(monkeypatch, caplog, mode, fi
         assert len(requests) == 2
     else:
         assert [body["content_raw"] for body in frames] == [preview, preview if mode == "replace" else ""]
-        assert requests[2][:2] == ("DELETE", f"{message_path}/stream")
         ordinary = [body for method, path, body in requests if method == "POST" and path == message_path]
         assert [body["msg_seq"] for body in ordinary] == ([2, 3] if send_error else [2])
         assert [body["markdown"]["content"] for body in ordinary] == [final] * len(ordinary)
         assert ordinary_delivery_flags == [False] * len(ordinary)
         assert ordinary_delivered == [final]
+
+
+@pytest.mark.parametrize(
+    "stream_failure, reject_final_fallback, commentary",
+    [(None, False, False), (None, False, True), ("summary", False, False),
+     ("final", False, False), ("final", True, False)],
+)
+@pytest.mark.skipif(
+    not getattr(GatewayStreamConsumer, "SUPPORTS_NATIVE_STREAM_PER_SEGMENT", False),
+    reason="requires the Hermes native message boundary support",
+)
+async def test_assistant_messages_are_independent_over_http(qq_http, stream_failure, reject_final_fallback, commentary):
+    from gateway.run_turn import GatewayTurnMixin
+
+    summary = "正在核对版本和配置。"
+    final = summary if reject_final_fallback else "现有配置支持连接。"
+    delivered = []
+    streams = {}
+    requests = []
+    summary_sent = asyncio.Event()
+    denied = False
+    final_requests = 0
+
+    async def handle(request):
+        nonlocal denied, final_requests
+        body = await request.json() if request.can_read_body else {}
+        endpoint = request.match_info["endpoint"]
+        requests.append((request.method, endpoint, body))
+        if request.method != "POST":
+            return web.Response(status=405)
+        if endpoint == "stream_messages":
+            stream_id = body.get("stream_msg_id") or f"stream-{body['msg_seq']}"
+            text = body["content_raw"]
+            if body["index"] == 0 and not denied:
+                fail_summary = stream_failure == "summary" and not summary_sent.is_set()
+                fail_final = stream_failure == "final" and summary_sent.is_set()
+                if fail_summary or fail_final:
+                    denied = True
+                    return web.json_response({"code": 40007}, status=400)
+            streams[stream_id] = streams.get(stream_id, "") + text
+            if body["input_state"] == 10:
+                delivered.append((streams[stream_id], stream_id))
+                if not summary_sent.is_set():
+                    summary_sent.set()
+            return web.json_response({"id": stream_id})
+        assert endpoint == "messages"
+        if summary_sent.is_set():
+            final_requests += 1
+            if reject_final_fallback and final_requests <= 2:
+                return web.json_response({"code": 40034105}, status=403)
+        ordinary_id = f"ordinary-{body.get('msg_seq', 'proactive')}"
+        delivered.append((body["markdown"]["content"], ordinary_id))
+        summary_sent.set()
+        return web.json_response({"id": ordinary_id})
+
+    async with qq_http(handle) as adapter:
+        consumer = GatewayStreamConsumer(adapter, "u", StreamConsumerConfig(chat_type="dm", cursor=""),
+                                         initial_reply_to_id="inbound")
+        task = asyncio.create_task(consumer.run())
+        try:
+            if commentary:
+                consumer.on_commentary(summary)
+            else:
+                consumer.on_delta(summary)
+                consumer.on_segment_break()  # The completed interim callback may precede the tool boundary.
+                consumer.on_delta(None)
+            await asyncio.wait_for(summary_sent.wait(), 2)
+            assert [text for text, _ in delivered] == [summary]
+            assert not consumer.final_content_delivered
+            consumer.on_tool_progress("🔍 核对配置")
+            if not commentary:
+                consumer.on_delta(final[:4])
+            consumer.finish(final)
+            await asyncio.wait_for(task, 3)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        confirmed = GatewayTurnMixin._run_agent_stream_confirmed_final_delivery(consumer, final)
+        if reject_final_fallback:
+            assert not confirmed and not consumer.final_content_delivered
+            assert [text for text, _ in delivered] == [summary]
+            assert (await adapter.send("u", final, reply_to="inbound")).success
+        else:
+            assert confirmed and consumer.final_content_delivered
+
+    assert [text for text, _ in delivered] == [summary, final]
+    assert delivered[0][1] != delivered[1][1]
+    assert delivered[0][1].startswith("ordinary-" if stream_failure == "summary" else "stream-")
+    assert delivered[1][1].startswith("ordinary-" if stream_failure == "final" else "stream-")
+    assert all(method == "POST" for method, _, _ in requests)
+    starts = [body for _, endpoint, body in requests if endpoint == "stream_messages" and body["index"] == 0]
+    assert [body["msg_seq"] for body in starts] == ([1, 3] if stream_failure == "summary" else [1, 2])
+    assert not adapter._streams and not adapter._pending_tails
 
 
 async def test_unavailable_stream_waits_for_final_before_fallback(bot):
@@ -414,7 +512,6 @@ async def test_consumer_tool_overlay_and_authoritative_final(bot):
     await asyncio.sleep(0.1)
     assert not requests
     consumer.on_delta("The answer is ")
-    consumer.on_segment_break()
     await asyncio.sleep(0.1)
     consumer.on_tool_progress("🔍 Searching")
     await asyncio.sleep(0.1)
@@ -448,7 +545,6 @@ async def test_consumer_retries_only_missing_suffix_after_two_failures(bot):
                                      initial_reply_to_id="inbound")
     task = asyncio.create_task(consumer.run())
     consumer.on_delta("confirmed")
-    consumer.on_segment_break()
     await asyncio.sleep(0.1)
     responses.extend([httpx.Response(400, json={"err_code": 40007}),
                       httpx.Response(200, json={"id": "stream"}),
@@ -517,7 +613,6 @@ async def test_approval_seals_existing_stream_with_the_answer_text(bot):
     task = asyncio.create_task(consumer.run())
     try:
         consumer.on_delta("Before approval")
-        consumer.on_segment_break()
         await asyncio.sleep(0.1)
         boundary, _ = consumer.close_for_approval_prompt()
         assert await asyncio.wait_for(boundary, 2)

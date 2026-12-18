@@ -128,6 +128,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # QQ Bot API does not support editing sent messages.
     SUPPORTS_MESSAGE_EDITING = False
     SUPPORTS_NATIVE_STREAMING = True
+    NATIVE_STREAM_PER_SEGMENT = True
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     ALLOW_ALL_ENV_PREFIX = "QQ"
 
@@ -1932,7 +1933,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return False
         key = chat_id, turn_id
         if not text and not finalize:
-            self._streams.setdefault(key, QQStream(chat_id, reply_to))
+            if key not in self._streams:
+                # The prior message's undelivered suffix belongs to that message.
+                self._pending_tails.pop((chat_id, reply_to), None)
+                self._streams[key] = QQStream(chat_id, reply_to)
             return True
         stream = self._streams.get(key)
         if stream is None:
