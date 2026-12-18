@@ -151,8 +151,9 @@ and guild channels use ordinary delivery. Their APIs do not offer these C2C indi
 - If QQ rejects streaming, the final answer goes through ordinary messages. After partial acceptance the
   plugin closes the stream and sends only the unconfirmed suffix. The same rule applies at QQ's
   `remain_msg_len` limit or 4,000 characters. Longer tails use Hermes Markdown chunking.
-  If the final answer actually changes an accepted prefix, the plugin attempts to recall the preview
-  before sending the corrected answer. A failed recall can leave the preview visible.
+  If the final answer changes an accepted prefix, the plugin attempts to recall the preview and hands
+  the complete answer to Hermes for ordinary delivery. Only that send can confirm the corrected
+  answer. A failed recall can leave the old preview visible.
 - [QQ reply limits](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)
   allow 4 private replies or 5 group replies per incoming message within 60 minutes, increased to 50
   for eligible groups. Input notices conservatively count toward the budget and leave one passive reply

@@ -107,12 +107,22 @@ class QQStream:
                     self.accepted[max(0, first_diff - 20):first_diff + 20],
                     text[max(0, first_diff - 20):first_diff + 20],
                 )
-                # The authoritative answer changed. Seal the old preview before
-                # attempting recall, then deliver the corrected answer in full.
+                # QQ cannot rewrite an accepted prefix, even in replace mode.
+                # Seal the preview and bound recall so Hermes can clear its
+                # optimistic native-final acknowledgement before the join ends.
                 await self.close(adapter)
                 if self.stream_id:
-                    await adapter.delete_message(self.chat, self.stream_id)
-                self.accepted = ""
+                    try:
+                        async with asyncio.timeout(1.5):
+                            if await adapter.delete_message(self.chat, self.stream_id):
+                                self.accepted = ""
+                    except TimeoutError:
+                        logger.warning("QQ stream preview recall timed out")
+                # The old text may still be visible. Only ordinary delivery can
+                # confirm this final, and it must start with the full answer.
+                chunks = adapter.truncate_message(text, adapter.MAX_MESSAGE_LENGTH)
+                adapter._remember_pending_tail(self.chat, self.reply_to, original, chunks)
+                return False
 
         # A stream keeps its original route. After the passive hour only the
         # final unconfirmed suffix can go out as a new proactive message.

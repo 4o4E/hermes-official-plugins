@@ -1548,8 +1548,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return await send_chunks(chunks, _send_one)
 
     async def _send_tail(self, chat_id: str, reply_to: str | None, original: str, chunks: list[str]) -> SendResult:
-        """Hermes retries the full final on False. Resume at the first unacknowledged
-        chunk if normal delivery also failed after a partial native stream."""
+        """Resume the ordinary part of a streamed reply at the first unacknowledged chunk."""
         key = chat_id, reply_to
 
         async def send_one(chunk):
@@ -1560,9 +1559,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._pending_tails.pop(key, None)
         else:
             delivered = (result.raw_response or {}).get("delivered_chunks", 0)
-            # Hermes strips the final answer before retrying normal delivery.
-            self._pending_tails[key] = original.strip(), chunks[delivered:]
+            self._remember_pending_tail(chat_id, reply_to, original, chunks[delivered:])
         return result
+
+    def _remember_pending_tail(self, chat_id: str, reply_to: str | None, original: str, chunks: list[str]) -> None:
+        # Hermes strips the final answer before retrying normal delivery.
+        self._pending_tails[chat_id, reply_to] = original.strip(), chunks
 
     async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
         sender = self._text_sender(self._guess_chat_type(chat_id))

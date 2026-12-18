@@ -9,9 +9,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from qqbot_plugin import adapter as adapter_module
 from qqbot_plugin.adapter import QQAdapter
 from qqbot_plugin.delivery import MessageLimits, QQAPIError
 
@@ -133,16 +136,95 @@ async def test_final_with_trimmed_trailing_space_finalizes_without_duplicate(bot
     assert not any(method == "DELETE" for method, _, _ in requests)
 
 
-async def test_replace_never_rewrites_accepted_prefix(bot):
-    adapter, requests, _ = bot
-    adapter._stream_mode = "replace"
-    await frame(adapter)
-    await frame(adapter, "original")
-    await frame(adapter, "temporary")
-    assert await frame(adapter, "corrected", end=True)
-    assert [r[2]["content_raw"] for r in requests[:2]] == ["original", "original"]
-    assert requests[2][:2] == ("DELETE", "/v2/users/u/messages/stream")
-    assert requests[3][2]["markdown"]["content"] == "corrected"
+@pytest.mark.parametrize(
+    "mode, final, recall_error, send_error",
+    [
+        ("append", "原先的预览，继续补齐", False, False),
+        ("replace", "修正后的最终答复", False, False),
+        ("append", "修正后的最终答复", True, False),
+        ("append", "修正后的最终答复", True, True),
+    ],
+)
+async def test_consumer_reconciles_final_over_http(monkeypatch, caplog, mode, final, recall_error, send_error):
+    preview = "原先的预览"
+    stream_path = "/v2/users/u/stream_messages"
+    message_path = "/v2/users/u/messages"
+    requests = []
+    ordinary_delivered = []
+    ordinary_delivery_flags = []
+    started = asyncio.Event()
+
+    async def handle(request):
+        body = await request.json() if request.can_read_body else None
+        requests.append((request.method, request.path, body))
+        if request.path == stream_path:
+            started.set()
+            return web.json_response({"id": "stream"})
+        if request.method == "DELETE":
+            if recall_error:
+                return web.json_response({"code": 40061001, "message": "请求参数无效"}, status=400)
+            return web.Response()
+        ordinary_delivery_flags.append(consumer.final_content_delivered)
+        if send_error and len(ordinary_delivery_flags) == 1:
+            return web.json_response({"code": 40034105}, status=403)
+        ordinary_delivered.append(body["markdown"]["content"])
+        return web.json_response({"id": "final"})
+
+    app = web.Application()
+    app.router.add_post(stream_path, handle)
+    app.router.add_post(message_path, handle)
+    app.router.add_delete(f"{message_path}/stream", handle)
+    adapter = QQAdapter(PlatformConfig(enabled=True, extra={"input_mode": mode}))
+    adapter._access_token = "test"
+    adapter._token_expires_at = time.time() + 600
+    adapter._running = True
+    adapter._ws = SimpleNamespace(closed=False)
+    consumer = GatewayStreamConsumer(adapter, "u", StreamConsumerConfig(chat_type="dm", cursor=""),
+                                     initial_reply_to_id="inbound")
+
+    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False) as client:
+        monkeypatch.setattr(adapter_module, "API_BASE", str(server.make_url("")).rstrip("/"))
+        adapter._http_client = client
+        task = asyncio.create_task(consumer.run())
+        try:
+            consumer.on_delta(preview)
+            consumer.on_segment_break()
+            await asyncio.wait_for(started.wait(), 2)
+            consumer.finish(final)
+            await asyncio.wait_for(task, 3)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        if send_error:
+            assert not consumer.final_response_sent
+            assert not consumer.final_content_delivered
+            assert not consumer.has_durably_delivered_text(final)
+            assert not ordinary_delivered
+            assert (await adapter.send("u", final, reply_to="inbound")).success
+        else:
+            assert consumer.final_content_delivered
+            assert consumer.delivered_final_matches(final)
+
+    assert ("40061001" in caplog.text) == recall_error
+    frames = [body for _, path, body in requests if path == stream_path]
+    assert [body["input_state"] for body in frames] == [1, 10]
+    assert [body["index"] for body in frames] == [0, 1]
+    assert [body.get("stream_msg_id") for body in frames] == [None, "stream"]
+    assert all(body["msg_id"] == "inbound" and body["msg_seq"] == 1 for body in frames)
+    assert not adapter._pending_tails and not adapter._streams
+    if final.startswith(preview):
+        assert [body["content_raw"] for body in frames] == [preview, final[len(preview):]]
+        assert len(requests) == 2
+    else:
+        assert [body["content_raw"] for body in frames] == [preview, preview if mode == "replace" else ""]
+        assert requests[2][:2] == ("DELETE", f"{message_path}/stream")
+        ordinary = [body for method, path, body in requests if method == "POST" and path == message_path]
+        assert [body["msg_seq"] for body in ordinary] == ([2, 3] if send_error else [2])
+        assert [body["markdown"]["content"] for body in ordinary] == [final] * len(ordinary)
+        assert ordinary_delivery_flags == [False] * len(ordinary)
+        assert ordinary_delivered == [final]
 
 
 async def test_unavailable_stream_waits_for_final_before_fallback(bot):
