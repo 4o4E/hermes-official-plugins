@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -28,6 +29,12 @@ def _string_list(value: Any, key: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value)
 
 
+def plugin_settings(config: dict, platform: str) -> dict:
+    entry = config.get("plugins", {}).get("entries", {}).get(platform, {})
+    configured = {**entry.get("config", {}), **entry.get("settings", {})}
+    return {key: configured[key] for key in _KEYS if configured.get(key) is not None}
+
+
 @dataclass(frozen=True)
 class GuildConfig:
     mode: str
@@ -38,6 +45,16 @@ class GuildConfig:
     @property
     def intent(self) -> int:
         return _INTENTS[self.mode]
+
+    def allows(self, target: str, group_policy: str, group_allow_from: Collection[str],
+               allow_all: Callable[[], bool]) -> bool:
+        if self.mode == "disabled":
+            return False
+        policy, entries = (group_policy, group_allow_from) if self.policy == "inherit" else (
+            self.policy, self.allow_from)
+        if policy == "open":
+            return allow_all()
+        return policy == "allowlist" and target in entries
 
     @classmethod
     def from_extra(cls, extra: dict) -> GuildConfig:

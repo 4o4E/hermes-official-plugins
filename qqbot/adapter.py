@@ -59,7 +59,7 @@ from .constants import (
     SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .delivery import MessageLimits, QQAPIError
-from .guild_config import GuildConfig
+from .guild_config import GuildConfig, plugin_settings
 from .streaming import QQStream
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -945,14 +945,32 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             guild_id=guild_id or None, role_authorized=True)
 
     def _is_guild_allowed(self, guild_or_channel_id: str) -> bool:
-        policy = self._guild.policy
-        if policy == "inherit":
-            if self._group_policy == "open":
-                return self._open_dm_opted_in()
-            return self._is_group_allowed(guild_or_channel_id)
-        if policy == "open":
-            return self._open_dm_opted_in()
-        return policy == "allowlist" and self._entry_matches(self._guild.allow_from, guild_or_channel_id)
+        return self._guild.allows(
+            guild_or_channel_id, self._group_policy, self._group_allow_from, self._open_dm_opted_in)
+
+    async def reauthorize_native_roles(self, source) -> bool:
+        """Recheck queued channel messages against the receiving profile's current ACL."""
+        if (source.platform != self.platform or source.chat_type != "group"
+                or not source.chat_id or not source.user_id or source.is_bot):
+            return False
+        target = source.guild_id or source.scope_id or source.chat_id
+
+        def check() -> bool:
+            from gateway.config import load_gateway_config
+            from hermes_cli.config import load_config_readonly
+
+            # Hermes binds the receiving profile before invoking this hook. Read
+            # its current settings so a queued event cannot retain a revoked grant.
+            current = load_gateway_config(strict=True).platforms.get(self.platform)
+            if current is None or not current.enabled:
+                return False
+            extra = {**plugin_settings(load_config_readonly(), PLATFORM_NAME), **(current.extra or {})}
+            return GuildConfig.from_extra(extra).allows(
+                target, str(extra.get("group_policy", "pairing")).strip().lower(),
+                _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom")),
+                self._open_dm_opted_in)
+
+        return await asyncio.to_thread(check)
 
     async def _handle_dm_message(self, d, msg_id, content, author, timestamp) -> None:
         guild_id = str(d.get("guild_id", ""))

@@ -20,7 +20,7 @@ from gateway.platforms._shared import config_connected_extra, env_is_connected
 # module (and the one ``QQAdapter`` class object) the registry and the standalone sender share.
 from . import gateway_env
 from .adapter import PLATFORM_NAME, QQAdapter, check_qq_requirements
-from .guild_config import GuildConfig
+from .guild_config import GuildConfig, plugin_settings
 
 logger = logging.getLogger(__name__)
 
@@ -144,8 +144,7 @@ def _setup_guild_messages() -> None:
     from hermes_cli.setup import prompt_choice
 
     config = load_config()
-    plugin = config.get("plugins", {}).get("entries", {}).get(PLATFORM_NAME, {})
-    settings = {**plugin.get("config", {}), **plugin.get("settings", {})}
+    settings = plugin_settings(config, PLATFORM_NAME)
     extra = config.get("platforms", {}).get(PLATFORM_NAME, {}).get("extra", {})
     current = GuildConfig.from_extra({**settings, **extra})
     modes = ("disabled", "mentions", "all")

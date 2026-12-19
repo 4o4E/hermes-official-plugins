@@ -81,6 +81,75 @@ async def test_channel_dispatch_reaches_gateway_with_channel_reply_route(monkeyp
         await adapter.cancel_background_tasks()
 
 
+@pytest.mark.plugin_registry
+@pytest.mark.parametrize(("guild", "config_in_plugin"), [("guild", False), (None, True)])
+async def test_channel_queue_rechecks_current_allowlist(monkeypatch, _isolated_hermes_home, guild, config_in_plugin):
+    from gateway.config import load_gateway_config
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_envelope import check_native_route
+    from gateway.session_ingress_context import native_callback, register_transport_home
+    from gateway.session_runtime_workers import mutation_tasks
+    from persistence.core.errors import AuthorityRefusal
+    from persistence_assembly import close_stores_under
+
+    monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "")
+    monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "false")
+    config_path = _isolated_hermes_home / "config.yaml"
+    settings = {
+        "guild_message_mode": "mentions",
+        "guild_policy": "allowlist",
+        "guild_allow_from": [guild or "channel"],
+    }
+    platform = "qqbot"
+    platform_config = {"enabled": True, "extra": {"group_policy": "disabled"}}
+    config = {"platforms": {platform: platform_config}}
+    if config_in_plugin:
+        config["plugins"] = {"entries": {platform: {"settings": settings}}}
+    else:
+        platform_config["extra"].update(settings)
+        settings = platform_config["extra"]
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    adapter = QQAdapter(PlatformConfig(**platform_config), settings=settings if config_in_plugin else None)
+    runner = GatewayRunner(load_gateway_config(strict=True))
+    adapter.gateway_runner = runner
+    runner.adapters = {adapter.platform: adapter}
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="qqbot-guild-test")
+    register_transport_home(runner, None, _isolated_hermes_home)
+
+    events = []
+
+    async def capture(event):
+        events.append(event)
+
+    adapter.set_message_handler(capture)
+    try:
+        await adapter._on_message("AT_MESSAGE_CREATE", _payload("AT_MESSAGE_CREATE", guild=guild)["d"])
+        await asyncio.gather(*adapter._background_tasks)
+        event, = events
+        with native_callback(runner, event, _isolated_hermes_home):
+            receipt = await authority.admit_native(event)
+        # Hold the committed row at the scheduling boundary before any model turn starts.
+        drain = authority.sessions[receipt.ref.session_id].task
+        drain.cancel()
+        await asyncio.gather(drain, return_exceptions=True)
+        rows = authority.persistence.admissions.list(session_id=receipt.ref.session_id)
+        row, = rows
+        assert (row.admission_id, row.request_id, row.status) == (receipt.admission_id, event.message_id, "queued")
+        await check_native_route(runner, row.payload, receipt.ref.session_id, event.source, adapter)
+
+        settings["guild_allow_from"] = ["channel"] if guild else []
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await authority._claim_next(receipt.ref, authority.sessions[receipt.ref.session_id])
+        assert authority.persistence.admissions.list(session_id=receipt.ref.session_id) == rows
+    finally:
+        await adapter.cancel_background_tasks()
+        await asyncio.gather(*mutation_tasks(authority))
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
 @pytest.mark.parametrize(("extra", "event_type", "guild", "author", "allow_all", "accepted"), [
     ({}, "AT_MESSAGE_CREATE", "guild", None, False, False),
     ({"guild_message_mode": "disabled", "guild_policy": "open"}, "AT_MESSAGE_CREATE", "guild", None, True, False),
