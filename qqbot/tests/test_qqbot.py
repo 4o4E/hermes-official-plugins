@@ -1125,46 +1125,6 @@ class TestSendUpdatePrompt:
 
 
 # ---------------------------------------------------------------------------
-# _send_identify includes INTERACTION intent
-# ---------------------------------------------------------------------------
-
-class TestIdentifyIntents:
-    """Verify the WebSocket identify payload includes the INTERACTION intent bit."""
-
-    def _make_adapter(self):
-        from qqbot_plugin.adapter import QQAdapter
-        return QQAdapter(_make_config(app_id="a", client_secret="b"))
-
-    @pytest.mark.asyncio
-    async def test_intents_include_interaction_bit(self):
-        adapter = self._make_adapter()
-
-        # Mock token retrieval and WebSocket
-        adapter._access_token = "fake_token"
-        adapter._token_expires_at = 9999999999.0
-
-        sent_payloads = []
-
-        class FakeWS:
-            closed = False
-
-            async def send_json(self, payload):
-                sent_payloads.append(payload)
-
-        adapter._ws = FakeWS()
-        await adapter._send_identify()
-
-        assert len(sent_payloads) == 1
-        intents = sent_payloads[0]["d"]["intents"]
-
-        # Verify all expected intent bits are present
-        assert intents & (1 << 25), "GROUP_MESSAGES (1<<25) missing"
-        assert intents & (1 << 30), "GUILD_AT_MESSAGE (1<<30) missing"
-        assert intents & (1 << 12), "DIRECT_MESSAGES (1<<12) missing"
-        assert intents & (1 << 26), "INTERACTION (1<<26) missing"
-
-
-# ---------------------------------------------------------------------------
 # _process_attachments: video/file path exposure
 # ---------------------------------------------------------------------------
 

@@ -40,6 +40,28 @@ config_schema:
     type: list
     default: []
     description: "Group OpenIDs where the bot developer is owner or admin and qualifies for 50 passive replies."
+  guild_message_mode:
+    type: str
+    default: disabled
+    choices: [disabled, mentions, all]
+    description: "Channel subscription: disabled, public @-mentions (bit 30), or private-domain messages (bit 9)."
+  guild_at_events:
+    type: list
+    default: [AT_MESSAGE_CREATE, GUILD_AT_MESSAGE_CREATE]
+    description: "Channel message dispatch names accepted in mentions mode."
+  guild_message_events:
+    type: list
+    default: [MESSAGE_CREATE, GUILD_MESSAGE_CREATE]
+    description: "Channel message dispatch names accepted in all mode."
+  guild_policy:
+    type: str
+    default: disabled
+    choices: [disabled, allowlist, open, inherit]
+    description: "Channel access: disabled, allowlist, open with allow-all opt-in, or inherit group access."
+  guild_allow_from:
+    type: list
+    default: []
+    description: "Allowed guild IDs, or channel IDs when an event has no guild ID. Quote IDs in YAML."
 requires_env:
   - name: QQ_APP_ID
     description: "QQ Bot App ID from QQ Open Platform (q.qq.com)"

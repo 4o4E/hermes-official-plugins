@@ -20,6 +20,7 @@ from gateway.platforms._shared import config_connected_extra, env_is_connected
 # module (and the one ``QQAdapter`` class object) the registry and the standalone sender share.
 from . import gateway_env
 from .adapter import PLATFORM_NAME, QQAdapter, check_qq_requirements
+from .guild_config import GuildConfig
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,8 @@ def setup_qqbot() -> None:
         save_env_values(QQ_ALLOW_ALL_USERS="false", QQ_ALLOWED_USERS=allowlist)
         print_success("  Allowlist saved.")
 
+    _setup_guild_messages()
+
     print()
     if user_openid:
         offer_home_channel("QQBOT_HOME_CHANNEL", user_openid, "your QQ user ID")
@@ -132,6 +135,45 @@ def setup_qqbot() -> None:
     print()
     print_success("🐧 QQ Bot configured!")
     print_info(f"  App ID: {credentials['app_id']}")
+
+
+def _setup_guild_messages() -> None:
+    from hermes_cli.cli_output import print_info
+    from hermes_cli.config import load_config, save_config
+    from hermes_cli.gateway_setup_wizard import prompt_csv
+    from hermes_cli.setup import prompt_choice
+
+    config = load_config()
+    plugin = config.get("plugins", {}).get("entries", {}).get(PLATFORM_NAME, {})
+    settings = {**plugin.get("config", {}), **plugin.get("settings", {})}
+    extra = config.get("platforms", {}).get(PLATFORM_NAME, {}).get("extra", {})
+    current = GuildConfig.from_extra({**settings, **extra})
+    modes = ("disabled", "mentions", "all")
+    print()
+    mode = modes[prompt_choice(
+        "  Which QQ channel messages should the bot receive?",
+        ["Disabled", "Public channel @-mentions", "Private-domain channel messages (requires approval from QQ)"],
+        modes.index(current.mode),
+    )]
+    updates: dict[str, Any] = {"guild_message_mode": mode}
+    if mode != "disabled":
+        policies = ("allowlist", "disabled", "open", "inherit")
+        policy = policies[prompt_choice(
+            "  How should channel access be authorized?",
+            ["Only allow listed IDs", "Disabled", "Allow every channel (requires allow-all opt-in)",
+             "Inherit the QQ group access policy"],
+            policies.index(current.policy) if current.mode != "disabled" else 0,
+        )]
+        updates["guild_policy"] = policy
+        if policy == "allowlist":
+            raw_ids = prompt_csv("  Allowed guild IDs (comma-separated)", ",".join(current.allow_from))
+            updates["guild_allow_from"] = [item for item in raw_ids.split(",") if item]
+        if policy == "open":
+            print_info("  Open channel access requires QQ_ALLOW_ALL_USERS=true or GATEWAY_ALLOW_ALL_USERS=true.")
+        print_info("  Confirm the channel intent in the QQ Open Platform.")
+        print_info("  Configure guild_at_events and guild_message_events in config.yaml to change event names.")
+    GuildConfig.from_extra({**settings, **extra, **updates})
+    save_config({"platforms": {PLATFORM_NAME: {"extra": updates}}}, merge_existing=True)
 
 
 # System-prompt platform hint (PlatformEntry.platform_hint); cached-prompt bytes, keep stable.

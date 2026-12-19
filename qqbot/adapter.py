@@ -59,6 +59,7 @@ from .constants import (
     SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .delivery import MessageLimits, QQAPIError
+from .guild_config import GuildConfig
 from .streaming import QQStream
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -199,6 +200,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom"))
         self._group_policy = str(extra.get("group_policy", "pairing")).strip().lower()
         self._group_allow_from = _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom"))
+        self._guild = GuildConfig.from_extra(extra)
+        self._inbound_handlers = {
+            **self._INBOUND_HANDLERS,
+            **dict.fromkeys(self._guild.events, "_handle_guild_message"),
+        }
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -579,15 +585,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return True
 
     async def _send_identify(self) -> None:
-        """Send op 2 Identify (reply to Hello); server answers with READY. Intents:
-        C2C_GROUP_AT_MESSAGES | PUBLIC_GUILD_MESSAGES | DIRECT_MESSAGE | INTERACTION."""
+        """Subscribe to C2C/group, direct messages, interactions, and the configured channel intent."""
         token = await self._ensure_token()
         payload = {"op": 2, "d": {
             "token": f"QQBot {token}",
-            "intents": (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26),
+            "intents": (1 << 25) | (1 << 12) | (1 << 26) | self._guild.intent,
             "shard": [0, 1],
             "properties": {"$os": "macOS", "$browser": "hermes-agent", "$device": "hermes-agent"}}}
-        await self._send_ws_auth("Identify", payload, "Identify sent")
+        await self._send_ws_auth("Identify", payload, "Identify sent (guild_mode=%s)", self._guild.mode)
 
     async def _send_resume(self) -> None:
         """Send op 6 Resume after a reconnect; on failure clear session → Identify next Hello."""
@@ -636,7 +641,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.info("[%s] Ready, session_id=%s", self._log_tag, self._session_id)
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
-            elif t in self._INBOUND_HANDLERS:
+            elif t in self._inbound_handlers:
                 asyncio.create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
                 self._create_task(self._on_interaction(d))
@@ -721,15 +726,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _on_message(self, event_type: str, d: Any) -> None:
         if not isinstance(d, dict):
             return
+        handler = self._inbound_handlers.get(event_type)
+        if not handler:
+            return
         msg_id = str(d.get("id", ""))
         if not msg_id or await self._is_duplicate_message(msg_id):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
             return
-        handler = self._INBOUND_HANDLERS.get(event_type)
-        if handler:
-            author = d.get("author") if isinstance(d.get("author"), dict) else {}
-            await getattr(self, handler)(
-                d, msg_id, str(d.get("content", "")).strip(), author, str(d.get("timestamp", "")))
+        author = d.get("author") if isinstance(d.get("author"), dict) else {}
+        await getattr(self, handler)(
+            d, msg_id, str(d.get("content", "")).strip(), author, str(d.get("timestamp", "")))
 
     # ── Inline-keyboard interactions (INTERACTION_CREATE) ──
 
@@ -920,23 +926,33 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group")
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
-        channel_id = str(d.get("channel_id", ""))
-        if not channel_id:
+        channel_id = str(d.get("channel_id") or "").strip()
+        author_id = str(author.get("id") or "").strip()
+        if not channel_id or not author_id or author.get("bot"):
             return
-        # group_policy ACL — guild channels are group-like; without it any guild
-        # member could bypass the allowlist.
-        guild_id = str(d.get("guild_id", ""))
-        author_id = str(author.get("id", ""))
-        if not self._is_group_allowed(guild_id or channel_id, author_id):
+        guild_id = str(d.get("guild_id") or "").strip()
+        if not self._is_guild_allowed(guild_id or channel_id):
             logger.debug("[%s] Guild message blocked by ACL: channel=%s user=%s", self._log_tag, channel_id, author_id)
             return
 
         member = d.get("member") if isinstance(d.get("member"), dict) else {}
         nick = str(member.get("nick", "")) or str(author.get("username", ""))
+        # Carry the verified guild grant through Hermes authorization while keeping
+        # channel_id as the conversation and reply destination.
         await self._ingest(
             d, msg_id, content, d.get("attachments"), timestamp,
             chat_id=channel_id, qq_chat_type="guild", user_id=author_id, user_name=nick or None, chat_type="group",
-            is_bot=bool(author.get("bot")))
+            guild_id=guild_id or None, role_authorized=True)
+
+    def _is_guild_allowed(self, guild_or_channel_id: str) -> bool:
+        policy = self._guild.policy
+        if policy == "inherit":
+            if self._group_policy == "open":
+                return self._open_dm_opted_in()
+            return self._is_group_allowed(guild_or_channel_id)
+        if policy == "open":
+            return self._open_dm_opted_in()
+        return policy == "allowlist" and self._entry_matches(self._guild.allow_from, guild_or_channel_id)
 
     async def _handle_dm_message(self, d, msg_id, content, author, timestamp) -> None:
         guild_id = str(d.get("guild_id", ""))
@@ -955,8 +971,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     _INBOUND_HANDLERS = {
         "C2C_MESSAGE_CREATE": "_handle_c2c_message",
         "GROUP_AT_MESSAGE_CREATE": "_handle_group_message",
-        "GUILD_MESSAGE_CREATE": "_handle_guild_message",
-        "GUILD_AT_MESSAGE_CREATE": "_handle_guild_message",
         "DIRECT_MESSAGE_CREATE": "_handle_dm_message"}
 
     # ── Shared inbound pipeline (all four message kinds) ──

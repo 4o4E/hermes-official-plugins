@@ -8,9 +8,9 @@ Connect Hermes to QQ through the **official QQ Bot API (v2)** with private (C2C)
 channels over QQ's bot WebSocket gateway, replies (text, markdown, inline approval/update buttons and native
 media) over the REST API, voice transcription, scan-to-configure setup and cron delivery to a home channel.
 
-Everything an existing setup relies on is unchanged: platform name `qqbot`, every `QQ_*` / `QQBOT_*` env var
-(including the legacy `QQ_HOME_CHANNEL`), the `platforms.qqbot` config keys and `QQBOT_HOME_CHANNEL`. Hermes
-installs this plugin automatically for profiles that used the built-in QQ Bot platform.
+Hermes installs this plugin automatically for profiles that used the built-in QQ Bot platform.
+Existing QQ credentials, DM and group settings, and home channel variables carry over. Channel
+subscriptions and access are configured separately.
 
 This plugin is **installed and enabled by default on every Hermes home** (catalog `default: true`). It does
 nothing until you configure it: with no `QQ_APP_ID` / `QQ_CLIENT_SECRET` the gateway never starts the adapter.
@@ -45,7 +45,7 @@ hermes gateway setup
 
 Select **QQ Bot**. You can scan a QR code with QQ on your phone to create and bind a bot automatically
 (recommended), or enter an existing App ID and App Secret. The wizard then asks how DMs are authorized (pairing
-approval, open, or an allowlist) and for a home channel.
+approval, open, or an allowlist), which channel messages to receive, and for a home channel.
 
 ### 3. Or configure by hand
 
@@ -105,6 +105,41 @@ platforms:
 
 An `open` DM or group policy without `QQ_ALLOW_ALL_USERS=true` (or `GATEWAY_ALLOW_ALL_USERS=true`) makes the
 gateway refuse to start. With an allowlist set, strangers get no pairing codes.
+
+#### Production example for QQ channels
+
+The following `config.yaml` settings receive public channel @-mentions from one allowed guild
+while QQ group chats are disabled. Replace the quoted guild ID with the ID from the channel's
+QQ event.
+
+```yaml
+platforms:
+  qqbot:
+    enabled: true
+    extra:
+      group_policy: disabled
+      guild_message_mode: mentions
+      guild_policy: allowlist
+      guild_allow_from: ["123456789012345678"]
+```
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `guild_message_mode` | `disabled` | `mentions` subscribes to public channel @-mentions with `PUBLIC_GUILD_MESSAGES` (`1 << 30`). `all` subscribes to private-domain channel messages with `GUILD_MESSAGES` (`1 << 9`). Use one mode per bot. |
+| `guild_at_events` | `[AT_MESSAGE_CREATE, GUILD_AT_MESSAGE_CREATE]` | Event names accepted in `mentions` mode. |
+| `guild_message_events` | `[MESSAGE_CREATE, GUILD_MESSAGE_CREATE]` | Event names accepted in `all` mode. |
+| `guild_policy` | `disabled` | `allowlist` admits listed guild IDs. `open` requires `QQ_ALLOW_ALL_USERS=true` or `GATEWAY_ALLOW_ALL_USERS=true`. `inherit` uses the existing `group_policy` and `group_allow_from` (including `QQ_GROUP_ALLOWED_USERS`). |
+| `guild_allow_from` | `[]` | List of quoted IDs for `allowlist`. When a payload includes `guild_id`, the allowlist applies to the entire guild. For payloads without it, the bot checks `channel_id`. |
+
+These settings also work under `plugins.entries.qqbot.settings`. Explicit platform settings take
+precedence. Both the subscription and access policy must allow channel messages. Bot-authored
+messages are ignored. The two lists retain the legacy channel event aliases.
+For an existing deployment that shares one allowlist between groups and channels, select the
+appropriate channel subscription mode and set `guild_policy: inherit`.
+
+Confirm the application type and enabled intents in the QQ Open Platform. Public bots receive
+only messages that @-mention the bot. Select `all` only for a private-domain application with
+permission to receive all channel messages. [QQ official SDK intent definitions](https://github.com/tencent-connect/botpy/blob/master/botpy/flags.py)
 
 ### 4. Start the gateway
 
