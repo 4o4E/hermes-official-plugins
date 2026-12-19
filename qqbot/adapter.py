@@ -59,7 +59,8 @@ from .constants import (
     SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .delivery import MessageLimits, QQAPIError
-from .guild_config import GuildConfig, plugin_settings
+from .forum import ForumActivity
+from .guild_config import ForumSubscription, GuildConfig, MessageSubscriptions, ScopeAccess, plugin_settings
 from .streaming import QQStream
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -201,10 +202,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_policy = str(extra.get("group_policy", "pairing")).strip().lower()
         self._group_allow_from = _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom"))
         self._guild = GuildConfig.from_extra(extra)
-        self._inbound_handlers = {
-            **self._INBOUND_HANDLERS,
-            **dict.fromkeys(self._guild.events, "_handle_guild_message"),
-        }
+        self._subscriptions = MessageSubscriptions.from_extra(extra, self._guild)
+        self._inbound_handlers = self._subscriptions.handlers
+        self._bot_user_id = ""
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -428,7 +428,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.info(
                         "[%s] Quick disconnect (%.1fs), count: %d", self._log_tag, duration, quick_disconnect_count
                     )
-                    if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
+                    if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT and code not in self._FATAL_CLOSE_CODES:
                         logger.error(
                             "[%s] Too many quick disconnects. "
                             "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
@@ -445,6 +445,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
                 desc = self._FATAL_CLOSE_CODES.get(code)
                 if desc:
+                    if code == 4014:
+                        logger.error(
+                            "[%s] QQ denied requested intents (%#x). Check QQ Open Platform permissions "
+                            "and disable unauthorized subscriptions in config.yaml: %s",
+                            self._log_tag, self._subscriptions.intent,
+                            ", ".join(self._subscriptions.optional) or "base C2C/group and interaction subscriptions",
+                        )
                     logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
                     self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
                     return
@@ -589,7 +596,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         token = await self._ensure_token()
         payload = {"op": 2, "d": {
             "token": f"QQBot {token}",
-            "intents": (1 << 25) | (1 << 12) | (1 << 26) | self._guild.intent,
+            "intents": self._subscriptions.intent,
             "shard": [0, 1],
             "properties": {"$os": "macOS", "$browser": "hermes-agent", "$device": "hermes-agent"}}}
         await self._send_ws_auth("Identify", payload, "Identify sent (guild_mode=%s)", self._guild.mode)
@@ -638,9 +645,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if t == "READY":
                 if isinstance(d, dict):  # store session_id for resume
                     self._session_id = d.get("session_id")
+                    user = d.get("user")
+                    self._bot_user_id = str(user.get("id") or "") if isinstance(user, dict) else ""
                     logger.info("[%s] Ready, session_id=%s", self._log_tag, self._session_id)
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
+            elif subscription := self._subscriptions.forums.get(t):
+                self._create_task(self._on_forum_event(t, d, subscription))
             elif t in self._inbound_handlers:
                 asyncio.create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
@@ -734,8 +745,37 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
             return
         author = d.get("author") if isinstance(d.get("author"), dict) else {}
+        if author.get("bot") or (self._bot_user_id and self._bot_user_id in
+                                (author.get("id"), author.get("user_openid"), author.get("member_openid"))):
+            return
         await getattr(self, handler)(
             d, msg_id, str(d.get("content", "")).strip(), author, str(d.get("timestamp", "")))
+
+    async def _on_forum_event(self, event_type: str, payload: Any, subscription: ForumSubscription) -> None:
+        if not isinstance(payload, dict):
+            return
+        author = payload.get("author") or {}
+        if isinstance(author, dict) and author.get("bot"):
+            return
+        event = ForumActivity.from_payload(payload, subscription.kind)
+        if not event.channel_id or not event.user_id or event.user_id == self._bot_user_id:
+            return
+        if not subscription.access.allows(guild_id=event.guild_id, channel_id=event.channel_id,
+                                          user_id=event.user_id, allow_all=self._open_dm_opted_in):
+            return
+        if event.item_id and await self._is_duplicate_message(
+            f"forum:{subscription.scope}:{event.channel_id}:{subscription.kind}:{event.item_id}"
+        ):
+            return
+        # Publishing a new forum topic is not a reply to the inbound thread.
+        # An observed event must not enter the conversation queue without a reply transport.
+        logger.info(
+            "[%s] QQ forum notification %s channel=%s thread=%s post=%s item=%s text_len=%d attachments=%d: "
+            "the official Bot API has no documented reply endpoint for this thread",
+            self._log_tag, event_type, event.channel_id, event.thread_id or "-", event.post_id or "-",
+            event.item_id or "-",
+            len(event.text), len(event.attachments),
+        )
 
     # ── Inline-keyboard interactions (INTERACTION_CREATE) ──
 
@@ -917,12 +957,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid, chat_type="dm")
 
     async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
+        await self._handle_group_full_message(d, msg_id, self._strip_at_mention(content), author, timestamp)
+
+    async def _handle_group_full_message(self, d, msg_id, content, author, timestamp) -> None:
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
-        if not group_openid or not self._is_group_allowed(group_openid, member):
+        if not group_openid or not member or not self._is_group_allowed(group_openid, member):
             return
         await self._ingest(
-            d, msg_id, self._strip_at_mention(content), d.get("attachments"), timestamp,
+            d, msg_id, self._strip_bot_mention(content), d.get("attachments"), timestamp,
             chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group")
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
@@ -940,7 +983,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Carry the verified guild grant through Hermes authorization while keeping
         # channel_id as the conversation and reply destination.
         await self._ingest(
-            d, msg_id, content, d.get("attachments"), timestamp,
+            d, msg_id, self._strip_bot_mention(content), d.get("attachments"), timestamp,
             chat_id=channel_id, qq_chat_type="guild", user_id=author_id, user_name=nick or None, chat_type="group",
             guild_id=guild_id or None, role_authorized=True)
 
@@ -950,8 +993,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def reauthorize_native_roles(self, source) -> bool:
         """Recheck queued channel messages against the receiving profile's current ACL."""
-        if (source.platform != self.platform or source.chat_type != "group"
-                or not source.chat_id or not source.user_id or source.is_bot):
+        if (source.platform != self.platform or not source.chat_id or source.chat_id.startswith("forum:")
+                or not source.user_id or source.is_bot):
+            return False
+        guild_dm = self._guild_dm_id(source.chat_id)
+        if source.chat_type != ("dm" if guild_dm else "group"):
             return False
         target = source.guild_id or source.scope_id or source.chat_id
 
@@ -965,6 +1011,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if current is None or not current.enabled:
                 return False
             extra = {**plugin_settings(load_config_readonly(), PLATFORM_NAME), **(current.extra or {})}
+            if guild_dm:
+                return ScopeAccess.from_extra(extra, "guild_dm").allows(
+                    guild_id=guild_dm, channel_id=source.parent_chat_id or "",
+                    user_id=source.user_id, allow_all=self._open_dm_opted_in)
             return GuildConfig.from_extra(extra).allows(
                 target, str(extra.get("group_policy", "pairing")).strip().lower(),
                 _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom")),
@@ -973,23 +1023,21 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return await asyncio.to_thread(check)
 
     async def _handle_dm_message(self, d, msg_id, content, author, timestamp) -> None:
-        guild_id = str(d.get("guild_id", ""))
-        if not guild_id:
+        guild_id = str(d.get("guild_id") or "").strip()
+        channel_id = str(d.get("channel_id") or "").strip()
+        author_id = str(author.get("id") or "").strip()
+        chat_id = f"guild-dm:{guild_id}"
+        if not self._guild_dm_id(chat_id) or not channel_id or not author_id:
             return
-        # dm_policy ACL — without it any guild member could bypass the allowlist via DM.
-        author_id = str(author.get("id", ""))
-        if not self._is_dm_intake_allowed(author_id):
+        if not self._subscriptions.guild_dm.allows(
+            guild_id=guild_id, channel_id=channel_id, user_id=author_id, allow_all=self._open_dm_opted_in
+        ):
             logger.debug("[%s] Guild DM blocked by ACL: guild=%s user=%s", self._log_tag, guild_id, author_id)
             return
         await self._ingest(
-            d, msg_id, content, d.get("attachments"), timestamp,
-            chat_id=guild_id, qq_chat_type="dm", user_id=author_id, chat_type="dm",
-            is_bot=bool(author.get("bot")))
-
-    _INBOUND_HANDLERS = {
-        "C2C_MESSAGE_CREATE": "_handle_c2c_message",
-        "GROUP_AT_MESSAGE_CREATE": "_handle_group_message",
-        "DIRECT_MESSAGE_CREATE": "_handle_dm_message"}
+            d, msg_id, self._strip_bot_mention(content), d.get("attachments"), timestamp,
+            chat_id=chat_id, qq_chat_type="guild_dm", user_id=author_id, chat_type="dm",
+            guild_id=guild_id, parent_chat_id=channel_id, role_authorized=True)
 
     # ── Shared inbound pipeline (all four message kinds) ──
 
@@ -1553,12 +1601,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send text/markdown: format, split via truncate_message(), retry transient failures."""
+        if chat_id.startswith("forum:"):
+            error = "QQ Bot has no documented API for replying inside a forum thread"
+            logger.warning("[%s] %s", self._log_tag, error)
+            return SendResult(success=False, error=error, retryable=False)
         # The consumer may still try the edit transport in groups after a
         # negative native probe. Decline its provisional send so only the
         # final snapshot reaches a chat where messages cannot be edited.
         if metadata and metadata.get("expect_edits"):
             return SendResult(success=False, error="QQ messages cannot be edited")
         if metadata and metadata.get("force_proactive_send"):
+            if self._guess_chat_type(chat_id) == "guild_dm":
+                return SendResult(success=False, error="QQ channel private messages support passive replies only")
             reply_to = None
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
@@ -1683,11 +1737,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _send_group_text(self, group_openid, content, reply_to=None, keyboard=None) -> SendResult:
         return await self._send_text_to("group", group_openid, content, reply_to, keyboard)
 
-    _TEXT_SENDERS = {"c2c": "_send_c2c_text", "group": "_send_group_text", "guild": "_send_guild_text"}
+    _TEXT_SENDERS = {
+        "c2c": "_send_c2c_text", "group": "_send_group_text", "guild": "_send_guild_text",
+        "guild_dm": "_send_guild_dm_text",
+    }
 
     def _text_sender(self, chat_type: str, *, keyboard_ok: bool = False):
-        """Bound text sender for *chat_type* (None if unsupported); guild lacks keyboards."""
-        if keyboard_ok and chat_type == "guild":
+        """Resolve the text sender and gate the C2C/group keyboard transport."""
+        if keyboard_ok and chat_type not in {"c2c", "group"}:
             return None
         name = self._TEXT_SENDERS.get(chat_type)
         return getattr(self, name) if name else None
@@ -1697,6 +1754,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if reply_to:
             body["msg_id"] = reply_to
         data = await self._api_request("POST", f"/channels/{channel_id}/messages", body)
+        return SendResult(success=True, message_id=data.get("id"), raw_response=data)
+
+    async def _send_guild_dm_text(self, chat_id: str, content: str, reply_to: str | None = None) -> SendResult:
+        guild_id = self._guild_dm_id(chat_id)
+        reply_to = reply_to or self._last_msg_id.get(chat_id)
+        if not guild_id or not reply_to:
+            return SendResult(success=False, error="QQ channel private replies require the incoming message ID")
+        data = await self._api_request(
+            "POST", f"/dms/{guild_id}/messages", {"content": content, "msg_id": reply_to})
         return SendResult(success=True, message_id=data.get("id"), raw_response=data)
 
     # ── Message recall ──
@@ -1823,7 +1889,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         chat_type = self._guess_chat_type(chat_id)
-        if chat_type == "guild":
+        if chat_type not in {"c2c", "group"}:
             return SendResult(success=False, error="Guild media send not supported via this path")
 
         try:
@@ -2011,7 +2077,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         chat_type = self._guess_chat_type(chat_id)
-        return {"name": chat_id, "type": "group" if chat_type in {"group", "guild"} else "dm"}
+        return {"name": chat_id, "type": "group" if chat_type in {"group", "guild", "forum"} else "dm"}
 
     @staticmethod
     def _is_url(source: str) -> bool:
@@ -2019,7 +2085,21 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     def _guess_chat_type(self, chat_id: str) -> str:
         """Determine chat type from stored inbound metadata, fallback to 'c2c'."""
+        if chat_id.startswith("guild-dm:"):
+            return "guild_dm"
+        if chat_id.startswith("forum:"):
+            return "forum"
         return self._chat_type_map.get(chat_id, "c2c")
+
+    @staticmethod
+    def _guild_dm_id(chat_id: str) -> str:
+        prefix, _, target = chat_id.partition(":")
+        return target if prefix == "guild-dm" and re.fullmatch(r"[A-Za-z0-9_-]+", target) else ""
+
+    def _strip_bot_mention(self, text: str) -> str:
+        if self._bot_user_id:
+            return re.sub(rf"^<@!?{re.escape(self._bot_user_id)}>\s*", "", text)
+        return text
 
     @staticmethod
     def _strip_at_mention(content: str) -> str:

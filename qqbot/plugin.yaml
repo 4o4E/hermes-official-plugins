@@ -62,6 +62,68 @@ config_schema:
     type: list
     default: []
     description: "Allowed guild IDs, or channel IDs when an event has no guild ID. Quote IDs in YAML."
+  c2c_events:
+    type: list
+    default: [C2C_MESSAGE_CREATE]
+    description: "QQ private chat creation events. An empty list disables private chat intake."
+  group_message_mode:
+    type: str
+    default: mentions
+    choices: [disabled, mentions, all]
+    description: "Group intake. All requires enabling receive-all on the QQ Open Platform."
+  group_at_events:
+    type: list
+    default: [GROUP_AT_MESSAGE_CREATE]
+    description: "Group message events in mentions mode."
+  group_message_events:
+    type: list
+    default: [GROUP_MESSAGE_CREATE]
+    description: "Group message events in all mode."
+  guild_dm_policy:
+    type: str
+    default: disabled
+    choices: [disabled, allowlist, open]
+    description: "Access for channel private messages. Open requires the existing allow-all opt-in."
+  guild_dm_events:
+    type: list
+    default: [DIRECT_MESSAGE_CREATE]
+    description: "Channel private message creation events (intent bit 12)."
+  guild_dm_allow_from:
+    type: list
+    default: []
+    description: "Rules composed of guild_id, channel_id, and/or user_id. Every field in a rule must match."
+  open_forum_policy:
+    type: str
+    default: disabled
+    choices: [disabled, allowlist, open]
+    description: "Read-only access for open forum events (intent bit 18)."
+  open_forum_events:
+    type: dict
+    default:
+      OPEN_FORUM_THREAD_CREATE: thread
+      OPEN_FORUM_POST_CREATE: post
+      OPEN_FORUM_REPLY_CREATE: reply
+    description: "Open forum creation event names and their payload types."
+  open_forum_allow_from:
+    type: list
+    default: []
+    description: "Open forum rules composed of guild_id, channel_id, and/or user_id."
+  private_forum_policy:
+    type: str
+    default: disabled
+    choices: [disabled, allowlist, open]
+    description: "Read-only access for private-domain forum events (intent bit 28)."
+  private_forum_events:
+    type: dict
+    default:
+      FORUM_THREAD_CREATE: thread
+      FORUM_POST_CREATE: post
+      FORUM_REPLY_CREATE: reply
+    description: "Private-domain forum creation event names and their payload types."
+  private_forum_allow_from:
+    type: list
+    default: []
+    description: "Private-domain forum rules composed of guild_id, channel_id, and/or user_id."
 requires_env:
   - name: QQ_APP_ID
     description: "QQ Bot App ID from QQ Open Platform (q.qq.com)"

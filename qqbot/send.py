@@ -198,6 +198,10 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
     the first media bubble; non-empty ``message`` is sent as a separate text
     message before the media.
     """
+    if chat_id.startswith("forum:"):
+        return _error("QQ Bot has no documented API for replying inside a forum thread.")
+    if chat_id.startswith("guild-dm:"):
+        return _error("QQ channel private replies require a live adapter and the incoming message ID.")
     try:
         import httpx
     except ImportError:

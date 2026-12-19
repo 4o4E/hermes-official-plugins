@@ -4,9 +4,9 @@
 
 > Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly built into [Hermes Agent](https://github.com/NousResearch/hermes-agent) core (`plugins/platforms/qqbot`); this directory carries its full history.
 
-Connect Hermes to QQ through the **official QQ Bot API (v2)** with private (C2C) chats, group @-mentions and guild
-channels over QQ's bot WebSocket gateway, replies (text, markdown, inline approval/update buttons and native
-media) over the REST API, voice transcription, scan-to-configure setup and cron delivery to a home channel.
+Connect Hermes to QQ through the **official QQ Bot API (v2)** with private (C2C) chats, groups, guild
+text channels and channel private messages. Supported chat surfaces receive events over QQ's bot gateway
+and send replies over REST. Forum notifications can also be enabled for read-only intake.
 
 Hermes installs this plugin automatically for profiles that used the built-in QQ Bot platform.
 Existing QQ credentials, DM and group settings, and home channel variables carry over. Channel
@@ -140,6 +140,69 @@ appropriate channel subscription mode and set `guild_policy: inherit`.
 Confirm the application type and enabled intents in the QQ Open Platform. Public bots receive
 only messages that @-mention the bot. Select `all` only for a private-domain application with
 permission to receive all channel messages. [QQ official SDK intent definitions](https://github.com/tencent-connect/botpy/blob/master/botpy/flags.py)
+
+#### Group full intake, channel private messages, and forum notifications
+
+The following example keeps group access disabled, enables private replies to one channel DM user,
+and observes open forum notifications from one subchannel. Credential and C2C settings can stay in
+the same configuration. Use the IDs from the respective QQ event payloads.
+
+```yaml
+platforms:
+  qqbot:
+    enabled: true
+    extra:
+      group_policy: disabled
+      guild_dm_policy: allowlist
+      guild_dm_allow_from:
+        - user_id: "144115218182563108"
+      open_forum_policy: allowlist
+      open_forum_allow_from:
+        - guild_id: "47129941624960822"
+          channel_id: "1661124"
+      private_forum_policy: disabled
+```
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `c2c_events` | `[C2C_MESSAGE_CREATE]` | C2C creation events. An empty list disables C2C intake. |
+| `group_message_mode` | `mentions` | `disabled`, `mentions`, or `all`. Enable **Receive all messages** in the QQ dashboard before using `all`. Group intake also requires the existing `group_policy` and `group_allow_from` configuration. |
+| `group_at_events` | `[GROUP_AT_MESSAGE_CREATE]` | Group creation events in mentions mode. |
+| `group_message_events` | `[GROUP_MESSAGE_CREATE]` | Group creation events in full mode. C2C and both group modes share `1 << 25`. |
+| `guild_dm_policy` | `disabled` | `allowlist` or `open` enables the channel DM intent (`1 << 12`). |
+| `guild_dm_events` | `[DIRECT_MESSAGE_CREATE]` | Channel DM creation events. |
+| `guild_dm_allow_from` | `[]` | Channel DM access rules. The event's `guild_id` is the **private conversation ID**. |
+| `open_forum_policy` | `disabled` | `allowlist` or `open` enables open forum notifications (`1 << 18`). |
+| `open_forum_events` | `OPEN_FORUM_THREAD_CREATE: thread`, `OPEN_FORUM_POST_CREATE: post`, `OPEN_FORUM_REPLY_CREATE: reply` | Event names mapped to the payload type. |
+| `open_forum_allow_from` | `[]` | Open forum access rules. |
+| `private_forum_policy` | `disabled` | `allowlist` or `open` enables private-domain forum notifications (`1 << 28`). Requires a private-domain bot. |
+| `private_forum_events` | `FORUM_THREAD_CREATE: thread`, `FORUM_POST_CREATE: post`, `FORUM_REPLY_CREATE: reply` | Event names mapped to the payload type. |
+| `private_forum_allow_from` | `[]` | Private-domain forum access rules. |
+
+Each new access rule is a mapping with one or more of `guild_id`, `channel_id`, and `user_id`.
+All entries in a rule must match, and any one matching rule grants access. Quote IDs in YAML.
+`open` requires `QQ_ALLOW_ALL_USERS=true` or `GATEWAY_ALLOW_ALL_USERS=true`.
+These settings are also available in `plugins.entries.qqbot.settings`. Settings in
+`platforms.qqbot.extra` take precedence. Disabled optional scenes do not subscribe to their intents.
+If QQ returns WebSocket close code `4014`, the adapter logs the requested intents and which
+optional subscriptions to review before restarting the gateway.
+
+- **Channel private messages.** QQ documents the intent without a private-domain-only restriction.
+  The application still needs channel DM capability, and QQ does not deliver these events in sandbox.
+  Replies use the original private conversation ID and inbound message ID. The durable queue rechecks
+  the current channel DM allowlist before accepting or running work authorized through that list.
+  [QQ channel DM event](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/dms/direct_message.md)
+  [QQ channel DM send API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/dms/post_dms_messages.md)
+- **Forum and post plaza.** Tencent documents open forum notifications and does not mark that intent
+  private-domain-only. Event availability still depends on the bot's account and platform grants.
+  Open notifications can contain only the guild, channel and author IDs. The adapter parses content
+  and attachment references when included. The public documentation exposes no Bot API for replying
+  to an existing topic, comment, or reply. The documented private-domain write operation creates a
+  new topic. Forum events are therefore logged after access checks without starting a model turn.
+  Scheduled-event subchannels expose schedule operations, with no documented chat event and reply pair.
+  [QQ open forum events](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/channel/content/forum/open_forum.md)
+  [QQ forum topic creation](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/channel/content/forum/put_thread.md)
+  [QQ schedule API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/channel/content/schedule/post_schedule.md)
 
 ### 4. Start the gateway
 
