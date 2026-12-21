@@ -189,8 +189,9 @@ optional subscriptions to review before restarting the gateway.
 
 - **Channel private messages.** QQ documents the intent without a private-domain-only restriction.
   The application still needs channel DM capability, and QQ does not deliver these events in sandbox.
-  Replies use the original private conversation ID and inbound message ID. The durable queue rechecks
-  the current channel DM allowlist before accepting or running work authorized through that list.
+  Each reply requires the triggering message ID and uses the original private conversation ID.
+  The durable queue rechecks the current channel DM allowlist for messages authorized through that
+  list. A direct Hermes user or pairing grant is an independent authorization in the queue.
   [QQ channel DM event](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/dms/direct_message.md)
   [QQ channel DM send API](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/dms/post_dms_messages.md)
 - **Forum and post plaza.** Tencent documents open forum notifications and does not mark that intent

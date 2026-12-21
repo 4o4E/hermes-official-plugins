@@ -291,6 +291,7 @@ async def test_configured_group_full_messages_and_channel_dm_replies(monkeypatch
     group = {"id": "group", "content": "<@another-user> group", "group_openid": "group",
              "author": {"member_openid": "sender"}, "mentions": [{"id": "another-user"}]}
     dm = _payload("DIRECT_MESSAGE_CREATE", guild=guild)["d"]
+    dm["id"] = group["id"]  # Same wire ID in a different conversation.
     dm["content"] = "<@!bot-id> **channel private message**"
     async with (
         TestServer(app) as server,
@@ -307,6 +308,8 @@ async def test_configured_group_full_messages_and_channel_dm_replies(monkeypatch
         await adapter._on_message("GROUP_AT_MESSAGE_CREATE", {**group, "id": "inactive"})
         await adapter._on_message("GROUP_MESSAGE_CREATE", {**group, "id": "self", "author": {"bot": True}})
         await adapter._on_message("DIRECT_MESSAGE_CREATE", {**dm, "id": "wrong-channel", "channel_id": "other"})
+        await adapter._on_message("DIRECT_MESSAGE_CREATE", {**dm, "id": None})
+        await adapter._on_message("DIRECT_MESSAGE_CREATE", dm)
         await asyncio.gather(*adapter._background_tasks)
         assert [event.text for event in delivered] == ["c2c", "<@another-user> group", "**channel private message**"]
         assert len({event.source.chat_id for event in delivered}) == 3
@@ -315,10 +318,20 @@ async def test_configured_group_full_messages_and_channel_dm_replies(monkeypatch
             assert (await adapter.send(event.source.chat_id, "answer", reply_to=event.message_id)).success
         proactive = await adapter.send(f"guild-dm:{guild}", "notice", metadata={"force_proactive_send": True})
         assert not proactive.success
+        # The live adapter has seen a message, but an unanchored send must not borrow its ID.
+        unanchored = await adapter.send(f"guild-dm:{guild}", "notice")
+        assert not unanchored.success and not unanchored.retryable
     assert [path for path, _ in requests] == [
         "/v2/users/sender/messages", "/v2/groups/group/messages", f"/dms/{guild}/messages",
     ]
-    assert requests[-1][1] == {"content": "answer", "msg_id": "inbound-message"}
+    assert requests[-1][1] == {"content": "answer", "msg_id": group["id"]}
+
+
+@pytest.mark.parametrize("content", ['{"status":"ready"}', "[1,2,3]", '{"paragraphs":"literal"}'])
+def test_forum_preserves_literal_json_text(content):
+    activity = ForumActivity.from_payload({"thread_info": {"content": content}}, "thread")
+    assert activity.text == content
+    assert not activity.attachments
 
 
 @pytest.mark.parametrize(("prefix", "bit"), [("open", 1 << 18), ("private", 1 << 28)])

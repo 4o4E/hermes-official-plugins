@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+_RICH_ELEMENT_KEYS = {
+    "text", "text_info", "url", "url_info", "at_info", "emoji_info", "channel_info",
+    "image", "video", "image_info", "video_info",
+}
+
 
 def _mapping(value) -> dict:
     return value if isinstance(value, dict) else {}
@@ -51,6 +56,7 @@ def _render(elements: list, media: list[str]) -> str:
 
 
 def render_content(content, media: list[str]) -> str:
+    original = content if isinstance(content, str) else ""
     if isinstance(content, str):
         if not content.lstrip().startswith(("{", "[")):
             return content
@@ -59,10 +65,14 @@ def render_content(content, media: list[str]) -> str:
         except json.JSONDecodeError:
             return content
     if isinstance(content, list):
-        return _render(content, media)
+        return _render(content, media) if any(
+            isinstance(elem, dict) and elem.keys() & _RICH_ELEMENT_KEYS for elem in content
+        ) else original
     data = _mapping(content)
-    return "\n".join(_render(_elements(_mapping(p).get("elems")), media)
-                     for p in _elements(data.get("paragraphs")))
+    paragraphs = data.get("paragraphs")
+    if not isinstance(paragraphs, list):
+        return original
+    return "\n".join(_render(_elements(_mapping(p).get("elems")), media) for p in paragraphs)
 
 
 @dataclass(frozen=True)

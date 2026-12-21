@@ -740,16 +740,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         handler = self._inbound_handlers.get(event_type)
         if not handler:
             return
-        msg_id = str(d.get("id", ""))
-        if not msg_id or await self._is_duplicate_message(msg_id):
-            logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
-            return
         author = d.get("author") if isinstance(d.get("author"), dict) else {}
         if author.get("bot") or (self._bot_user_id and self._bot_user_id in
                                 (author.get("id"), author.get("user_openid"), author.get("member_openid"))):
             return
+        msg_id = str(d.get("id") or "").strip()
+        dedup_id = msg_id
+        if handler == "_handle_dm_message" and msg_id:
+            # Keep the wire ID for replies. The private conversation scopes replay detection.
+            dedup_id = f"guild-dm:{d.get('guild_id') or ''}:{msg_id}"
+        if not msg_id or await self._is_duplicate_message(dedup_id):
+            logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
+            return
         await getattr(self, handler)(
-            d, msg_id, str(d.get("content", "")).strip(), author, str(d.get("timestamp", "")))
+            d, msg_id, str(d.get("content") or "").strip(), author, str(d.get("timestamp", "")))
 
     async def _on_forum_event(self, event_type: str, payload: Any, subscription: ForumSubscription) -> None:
         if not isinstance(payload, dict):
@@ -1611,9 +1615,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if metadata and metadata.get("expect_edits"):
             return SendResult(success=False, error="QQ messages cannot be edited")
         if metadata and metadata.get("force_proactive_send"):
-            if self._guess_chat_type(chat_id) == "guild_dm":
-                return SendResult(success=False, error="QQ channel private messages support passive replies only")
             reply_to = None
+        if self._guess_chat_type(chat_id) == "guild_dm" and not reply_to:
+            return SendResult(success=False, retryable=False,
+                              error="QQ channel private replies require the incoming message ID")
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         if not content or not content.strip():
@@ -1758,7 +1763,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _send_guild_dm_text(self, chat_id: str, content: str, reply_to: str | None = None) -> SendResult:
         guild_id = self._guild_dm_id(chat_id)
-        reply_to = reply_to or self._last_msg_id.get(chat_id)
         if not guild_id or not reply_to:
             return SendResult(success=False, error="QQ channel private replies require the incoming message ID")
         data = await self._api_request(
